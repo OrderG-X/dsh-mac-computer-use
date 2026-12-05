@@ -20,13 +20,13 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, readConfig } from './setup.js'
+import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, FIFO, fifoOpen, overlayRunning, recordOverlayPid, clearOverlayPid, readConfig } from './setup.js'
 import { PANEL_ROUTE, panelHandler } from './panel.js'
 
 export const name = 'dsh-mac-computer-use'
 export const inject = ['tools']
 
-const TRACE = '/tmp/dsh-mac-computer-use.log'
+const TRACE = process.env.DSH_CU_TRACE || '/tmp/dsh-mac-computer-use.log'
 function trace(line) {
   try { fs.appendFileSync(TRACE, `${new Date().toISOString()} ${line}\n`) } catch {}
 }
@@ -43,8 +43,6 @@ function cuBin() {
 // 不需要开机常驻，用户零操作。DSH 设置页里关掉「显示光标」就不起、也不让命令行去起。
 // 浮层闲 60 秒会自己退出，所以每次都探一下：FIFO 能以非阻塞方式打开 = 有读者 = 浮层活着。
 
-// 本用户私有临时目录（0700）下，别的账号占不了也读不到；dsh-cu 和浮层用同一个算法（confstr DARWIN_USER_TEMP_DIR）
-const FIFO = (() => { try { return path.join(execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim(), 'dsh-cursor.fifo') } catch { return path.join(os.tmpdir(), 'dsh-cursor.fifo') } })()
 // 浮层拉不起来（比如二进制坏了）就歇 5 分钟再试，别让每次桌面操作都白等
 let cursorFailedAt = 0
 // 正在拉起浮层的那一次：并发的工具调用一起等它，别起两个
@@ -52,21 +50,6 @@ let cursorStarting = null
 
 const cursorOn = () => readConfig().showCursor !== false
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
-
-function fifoOpen() {
-  try {
-    if (!fs.statSync(FIFO).isFIFO()) return -1          // 残留的普通文件别往里写
-    return fs.openSync(FIFO, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK)
-  } catch { return -1 }                                  // 没文件 / 没读者（ENXIO）
-}
-
-/** 只认当前账号的浮层：别的账号开着浮层不算（否则每次操作都白等它的 FIFO） */
-function overlayRunning() {
-  return new Promise((resolve) => {
-    if (typeof process.getuid !== 'function') return resolve(false)
-    execFile('/usr/bin/pgrep', ['-U', String(process.getuid()), '-f', 'dsh-cursor-overlay'], (err) => resolve(!err))
-  })
-}
 
 /** 异步等浮层就绪：DSH 宿主是单线程，绝不能同步睡（以前用 Atomics.wait，会把整个 DSH 卡住最多 2 秒） */
 function ensureCursor() {
@@ -79,13 +62,19 @@ async function startCursor() {
   const fd = fifoOpen()
   if (fd >= 0) { fs.closeSync(fd); return }
   // 进程在、FIFO 还没好 = 刚起（刚装好的二进制第一次启动 macOS 要验一下，会慢一点）：等它，别再起第二个
-  const running = await overlayRunning()
+  const running = overlayRunning()
   if (!running) {
     if (Date.now() - cursorFailedAt < 5 * 60_000) return
     try {
       fs.accessSync(OVERLAY, fs.constants.X_OK)
       // FIFO 明着传：旧版浮层默认还是 /tmp 下那个公用路径
       const child = spawn(OVERLAY, ['--fifo', FIFO], { detached: true, stdio: 'ignore' })
+      recordOverlayPid(child.pid)
+      child.once('exit', () => clearOverlayPid(child.pid))
+      child.once('error', (err) => {
+        cursorFailedAt = Date.now()
+        trace(`光标浮层起不来: ${err.message}`)
+      })
       child.unref()
     } catch (e) {
       cursorFailedAt = Date.now()
@@ -104,7 +93,7 @@ async function startCursor() {
       return
     }
   }
-  if (!(await overlayRunning())) {
+  if (!overlayRunning()) {
     cursorFailedAt = Date.now()
     trace('光标浮层起不来：拉起后 2 秒内没见到它（不影响操作，只是看不见光标；5 分钟后再试）')
   }
@@ -702,9 +691,19 @@ export function apply(ctx, config) {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['webServer'], (sub) => {
         if (!sub || typeof sub.effect !== 'function' || !sub.webServer) return
+        const getConnection = () => {
+          for (const target of [ctx, sub]) {
+            if (typeof target?.get !== 'function') continue
+            try {
+              const conn = target.get('connection')
+              if (conn != null) return conn
+            } catch {}
+          }
+          return null
+        }
         sub.effect(() => sub.webServer.register({
-          kind: 'exact', path: PANEL_ROUTE,
-          handler: panelHandler({ origin: () => sub.webServer.getOrigin(), trace }),
+          kind: 'exact', path: PANEL_ROUTE, auth: 'required',
+          handler: panelHandler({ origin: () => sub.webServer.getOrigin(), connection: getConnection, trace }),
         }), 'dsh-mac-computer-use: settings panel route')
         trace(`设置页路由已挂上 ${PANEL_ROUTE}`)
       })

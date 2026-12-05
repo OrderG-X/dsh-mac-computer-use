@@ -4,9 +4,8 @@
  *   GET  /dsh-mac-computer-use/panel           → 状态（命令行工具、光标浮层、两项系统权限、看得到几个窗口、光标开关）
  *   POST /dsh-mac-computer-use/panel {action}  → cursor / copyInstall / copyUpdate / openSettings，回新状态
  *
- * 页面（client.js）跑在 DSH 的网页端，只能走 HTTP。webServer 本身不做鉴权，
- * 而浏览器里随便哪个网页都摸得到 127.0.0.1，所以自己把门：只收本机连接、Host 必须是本机名、
- * 跨站的 Origin 一律拒、POST 必须是 JSON（跨站发不出来，会先被预检挡住）。
+ * 0.2.3+ 使用宿主传入的 owner 身份，0.2.2 调 connection 校验，无鉴权服务的旧版限本机。
+ * 所有入口均校验请求来源，POST 只收 JSON。
  */
 
 import { execFile, execFileSync } from 'node:child_process'
@@ -53,21 +52,41 @@ export async function panelState() {
   return { ...base, bin: bin && { source: bin.source, outdated }, overlay: overlayState(), perms, windows }
 }
 
-/** 跨站请求一律拒：没带 Origin（同源 GET、curl）放行；带了就必须是 DSH 自己。 */
-function allowed(req, origin) {
-  if (!LOOPBACK.has(req.socket.remoteAddress)) return false
-  if (!LOOPBACK_HOST.test(req.headers.host || '')) return false
+function originAllowed(req, origin) {
+  const site = String(req.headers['sec-fetch-site'] || '').toLowerCase()
+  if (site === 'cross-site' || site === 'same-site') return false
   const from = req.headers.origin
   if (!from) return true
   if (from === 'null') return false
-  let own
-  try { own = origin() } catch { own = '' }
-  if (from === own) return true
+  if (from === 'dsh-app://app') return LOOPBACK.has(req.socket.remoteAddress)
+  const host = req.headers.host
+  if (host && (from === `https://${host}` || from === `http://${host}`)) return true
   try {
+    const own = origin()
+    if (from === own) return true
     const a = new URL(from), b = new URL(own)
-    return LOOPBACK_HOST.test(a.host) && a.port === b.port && a.protocol === b.protocol
+    return from === a.origin && LOOPBACK_HOST.test(a.host) && LOOPBACK_HOST.test(b.host) &&
+      a.port === b.port && a.protocol === b.protocol
   } catch {
     return false
+  }
+}
+
+function allowed(req, origin) {
+  return LOOPBACK.has(req.socket.remoteAddress) && LOOPBACK_HOST.test(req.headers.host || '') && originAllowed(req, origin)
+}
+
+function admissionStatus(req, peer, connection, origin) {
+  if (peer !== undefined) return peer?.principal?.kind === 'owner' && originAllowed(req, origin) ? 0 : 403
+  try {
+    const conn = typeof connection === 'function' ? connection() : connection
+    if (conn == null) return allowed(req, origin) ? 0 : 403
+    if (typeof conn.requestRejection !== 'function') return 403
+    const rejected = conn.requestRejection(req)
+    if (rejected) return rejected === 401 ? 401 : 403
+    return originAllowed(req, origin) ? 0 : 403
+  } catch {
+    return 403
   }
 }
 
@@ -90,19 +109,20 @@ function readJson(req, limit = 4096) {
  * @param deps.origin - DSH 网页端自己的 origin（webServer.getOrigin）
  * @param deps.trace - 日志
  */
-export function panelHandler({ origin, trace = () => {} }) {
-  return async (req, res) => {
+export function panelHandler({ origin, connection, trace = () => {} }) {
+  return async (req, res, peer) => {
     const send = (code, body) => {
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
     }
-    if (!allowed(req, origin)) {
-      trace(`设置页路由拒绝了一个请求：${req.socket.remoteAddress} host=${req.headers.host} origin=${req.headers.origin}`)
-      return send(403, { error: 'forbidden' })
+    const denied = admissionStatus(req, peer, connection, origin)
+    if (denied) {
+      trace(`设置页路由拒绝了请求（${denied}）：${req.socket.remoteAddress}`)
+      return send(denied, { error: denied === 401 ? 'unauthorized' : 'forbidden' })
     }
     if (req.method === 'GET') return send(200, await panelState())
     if (req.method !== 'POST') return send(405, { error: 'method not allowed' })
-    if (!/^application\/json\b/i.test(req.headers['content-type'] || '')) return send(415, { error: 'expect application/json' })
+    if (!/^application\/json(?:\s*;|$)/i.test(req.headers['content-type'] || '')) return send(415, { error: 'expect application/json' })
 
     let body
     try { body = await readJson(req) } catch (e) { return send(400, { error: e.message }) }
@@ -111,7 +131,7 @@ export function panelHandler({ origin, trace = () => {} }) {
       switch (body.action) {
         case 'cursor':
           writeConfig({ showCursor: !!body.on })
-          if (!body.on) stopOverlay()
+          if (!body.on) await stopOverlay()
           trace(`设置页：桌面光标 ${body.on ? '开' : '关'}`)
           break
         case 'copyInstall':
