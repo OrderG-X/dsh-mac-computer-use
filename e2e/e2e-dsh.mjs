@@ -12,7 +12,6 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import http from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -56,16 +55,6 @@ const check = (name, cond, extra = '') => {
   return !!cond
 }
 const failed = () => results.filter((r) => !r.ok)
-
-function get(url) {
-  return new Promise((resolve, reject) => {
-    http.get(url, { timeout: 15000 }, (res) => {
-      const chunks = []
-      res.on('data', (c) => chunks.push(c))
-      res.on('end', () => resolve({ status: res.statusCode, text: Buffer.concat(chunks).toString('utf8') }))
-    }).on('error', reject).on('timeout', function () { this.destroy(new Error('timeout')) })
-  })
-}
 
 /** DSH 装好的插件目录里那份程序（DSH_HOME 下的 node_modules，按真实路径去重） */
 function installedBins(dir, out = new Set(), depth = 0) {
@@ -117,17 +106,29 @@ try {
   })
   if (!check('DSH 网页版起来了', url, webLog.slice(-2000))) throw new Error('网页版没起来')
 
+  // 换取网页版登录 cookie（DSH 0.2.2+ 开启登录校验）
+  const u = new URL(url)
+  const first = await fetch(url, { redirect: 'manual' })
+  const cookie = (first.headers.getSetCookie?.() || []).map((c) => c.split(';')[0]).join('; ')
+  const token = u.searchParams.get('token')
+  const authHeaders = { ...(cookie ? { cookie } : {}), ...(token ? { authorization: `Bearer ${token}` } : {}) }
+
   let st = null
   let last = ''
   for (let i = 0; i < 60 && !st; i++) {
     try {
-      const r = await get(`${new URL(url).origin}/dsh-mac-computer-use/panel`)
-      last = `HTTP ${r.status} ${r.text.slice(0, 200)}`
-      if (r.status === 200) st = JSON.parse(r.text)
+      const r = await fetch(`${u.origin}/dsh-mac-computer-use/panel`, { headers: authHeaders, signal: AbortSignal.timeout(15000) })
+      const text = await r.text()
+      last = `HTTP ${r.status} ${text.slice(0, 200)}`
+      if (r.ok) st = JSON.parse(text)
     } catch (e) { last = e.message }
     if (!st) await sleep(1000)
   }
   if (!check('设置页接口能用', st, last)) throw new Error('设置页没数据')
+  if (token) {
+    const unauth = await fetch(`${u.origin}/dsh-mac-computer-use/panel`, { signal: AbortSignal.timeout(15000) })
+    check('未登录请求被设置页路由拦截（401/403）', unauth.status === 401 || unauth.status === 403, `HTTP ${unauth.status}`)
+  }
   check('设置页报的插件版本对', st.plugin === PKG.version, st.plugin)
   check('设置页：命令行工具已装好 · 插件自带', st.bin && st.bin.source === 'bundled' && !st.bin.outdated, JSON.stringify(st.bin))
   check('设置页：光标浮层在', st.overlay && st.overlay.installed, JSON.stringify(st.overlay))
