@@ -43,7 +43,8 @@ func argValue(_ name: String, _ fallback: String) -> String {
 
 let fifoPath = argValue("--fifo", {
     var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-    let dir = confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 ? String(cString: buf) : NSTemporaryDirectory()
+    let dir = ProcessInfo.processInfo.environment["DSH_CU_OVERLAY_DIR"] ??
+        (confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 ? String(cString: buf) : NSTemporaryDirectory())
     return (dir as NSString).appendingPathComponent("dsh-cursor.fifo")
 }())
 /// 箭头画在 size×size 的方框里（跟浏览器的 26px 一样）
@@ -785,18 +786,113 @@ final class EffectsController: NSObject {
     }
 }
 
-let controller = OverlayController()
-let effects = EffectsController()
-
 // ---- FIFO 命令通道 ----
-try? FileManager.default.removeItem(atPath: fifoPath)
-mkfifo(fifoPath, 0o600)
+let pidPath = URL(fileURLWithPath: fifoPath).deletingLastPathComponent()
+    .appendingPathComponent("dsh-cursor-overlay.pid").path
 
-let fd = open(fifoPath, O_RDONLY | O_NONBLOCK)
-if fd < 0 {
-    FileHandle.standardError.write("dsh-cursor-overlay: 无法打开 FIFO \(fifoPath)\n".data(using: .utf8)!)
+func stillNames(_ path: String, _ opened: stat) -> Bool {
+    var st = stat()
+    return lstat(path, &st) == 0 && st.st_dev == opened.st_dev && st.st_ino == opened.st_ino
+}
+
+func hasLiveFifoReader(_ path: String) -> Bool {
+    var st = stat()
+    guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFIFO, st.st_uid == getuid() else { return false }
+    let writer = open(path, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
+    if writer >= 0 { close(writer); return true }
+    return false
+}
+
+// 兼容不锁 PID 文件的旧浮层：已有活读端就直接让位。
+if hasLiveFifoReader(fifoPath) { exit(0) }
+
+// 独占 PID 文件；即使两个 DSH 同时拉起浮层，也只有一个能接管 FIFO。
+// 撞上 EWOULDBLOCK 且 FIFO 已无活读端（旧实例正在退出或新实例刚启动）时短等重试，避免退出瞬间误丢浮层。
+var pidFD: Int32 = -1
+var pidStat = stat()
+for _ in 0..<16 {
+    if hasLiveFifoReader(fifoPath) { exit(0) }
+    let cand = open(pidPath, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW, 0o600)
+    if cand < 0 {
+        if errno == EWOULDBLOCK { usleep(25_000); continue }
+        exit(1)
+    }
+    var st = stat()
+    guard fstat(cand, &st) == 0, st.st_uid == getuid(),
+          st.st_mode & S_IFMT == S_IFREG, st.st_nlink == 1 else { close(cand); exit(1) }
+    if stillNames(pidPath, st) {
+        pidFD = cand
+        pidStat = st
+        break
+    }
+    close(cand)
+}
+guard pidFD >= 0 else { exit(hasLiveFifoReader(fifoPath) ? 0 : 1) }
+
+let myPIDBytes = Array("\(getpid())\n".utf8)
+guard ftruncate(pidFD, 0) == 0, lseek(pidFD, 0, SEEK_SET) == 0 else {
+    if stillNames(pidPath, pidStat) { unlink(pidPath) }
+    close(pidFD)
     exit(1)
 }
+let wrote = myPIDBytes.withUnsafeBytes { ptr -> Int in
+    guard let base = ptr.baseAddress else { return -1 }
+    return write(pidFD, base, ptr.count)
+}
+guard wrote == myPIDBytes.count else {
+    if stillNames(pidPath, pidStat) { unlink(pidPath) }
+    close(pidFD)
+    exit(1)
+}
+
+// 在 O_EXLOCK 保护下创建并打开 FIFO，避免旧实例退出删 FIFO 与新实例建 FIFO 互相踩踏。
+if mkfifo(fifoPath, 0o600) != 0 {
+    var st = stat()
+    guard errno == EEXIST, lstat(fifoPath, &st) == 0, st.st_mode & S_IFMT == S_IFIFO,
+          st.st_uid == getuid() else {
+        if stillNames(pidPath, pidStat) { unlink(pidPath) }
+        close(pidFD)
+        exit(1)
+    }
+    let writer = open(fifoPath, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
+    if writer >= 0 {
+        close(writer)
+        if stillNames(pidPath, pidStat) { unlink(pidPath) }
+        close(pidFD)
+        exit(0)
+    }
+}
+
+let fd = open(fifoPath, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+var fifoStat = stat()
+guard fd >= 0, fstat(fd, &fifoStat) == 0, fifoStat.st_mode & S_IFMT == S_IFIFO, fifoStat.st_uid == getuid() else {
+    FileHandle.standardError.write("dsh-cursor-overlay: 无法打开 FIFO \(fifoPath)\n".data(using: .utf8)!)
+    if stillNames(pidPath, pidStat) { unlink(pidPath) }
+    close(pidFD)
+    exit(1)
+}
+
+atexit {
+    if stillNames(fifoPath, fifoStat) { unlink(fifoPath) }
+    // PID 文件由本进程独占持有；核对当前路径与内容仍属自己后再删除，并显式 close 立即释放 O_EXLOCK。
+    var bytes = [UInt8](repeating: 0, count: 32)
+    let count = pread(pidFD, &bytes, bytes.count, 0)
+    if count == myPIDBytes.count && bytes.prefix(count).elementsEqual(myPIDBytes) && stillNames(pidPath, pidStat) {
+        unlink(pidPath)
+    }
+    close(pidFD)
+}
+// 信号处理转到主队列，避免在 POSIX 信号处理器里做文件或 AppKit 操作。
+let exitSignals = [SIGTERM, SIGINT].map { signo -> DispatchSourceSignal in
+    signal(signo, SIG_IGN)
+    let source = DispatchSource.makeSignalSource(signal: signo, queue: .main)
+    source.setEventHandler { exit(0) }
+    source.resume()
+    return source
+}
+
+let controller = OverlayController()
+let effects = EffectsController()
 
 func handle(_ line: String) {
     lastActivity = Date()
@@ -871,7 +967,6 @@ let idleTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { _ in
         controller.exiting = true
         controller.fadeOut {
             controller.hide(); effects.hideLens(); effects.setFog(false)
-            try? FileManager.default.removeItem(atPath: fifoPath)
             exit(0)
         }
     }

@@ -8,6 +8,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { setTimeout as delay } from 'node:timers/promises'
 
 /** 安装包里自带的程序（发版时编好的通用程序，Apple 芯片和 Intel 都能跑），见 tools/build-bin.mjs */
 const BUNDLED_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), 'bin')
@@ -65,22 +66,137 @@ export function findBin() {
   return null
 }
 
-export const OVERLAY = process.env.DSH_CU_OVERLAY || bundled('dsh-cursor-overlay') || path.join(os.homedir(), '.dsh/bin/dsh-cursor-overlay')
+const installedOverlay = path.join(os.homedir(), '.dsh/bin/dsh-cursor-overlay')
+export const OVERLAY = process.env.DSH_CU_OVERLAY || bundled('dsh-cursor-overlay') || installedOverlay
+const overlayBinaries = process.env.DSH_CU_OVERLAY
+  ? [OVERLAY]
+  : [path.join(BUNDLED_DIR, 'dsh-cursor-overlay'), installedOverlay]
 
-// 只认当前账号的浮层：别的账号开着的不算、也不去关
-// Windows / Linux 上没有 getuid：模块顶层直接调会让整个插件导入失败（DSH 里显示「没启动」）
-const UID = typeof process.getuid === 'function' ? String(process.getuid()) : ''
-const MINE = ['-U', UID, '-f', 'dsh-cursor-overlay']
-
-export function overlayState() {
-  let installed = false, running = false
-  try { fs.accessSync(OVERLAY, fs.constants.X_OK); installed = true } catch {}
-  try { execFileSync('/usr/bin/pgrep', MINE, { stdio: 'ignore' }); running = true } catch {}
-  return { installed, running }
+function overlayDir() {
+  if (process.env.DSH_CU_OVERLAY_DIR) return process.env.DSH_CU_OVERLAY_DIR
+  if (process.platform === 'darwin') {
+    try {
+      const dir = execFileSync('/usr/bin/getconf', ['DARWIN_USER_TEMP_DIR'], { encoding: 'utf8' }).trim()
+      if (dir) return dir
+    } catch {}
+  }
+  return os.tmpdir()
 }
 
-export function stopOverlay() {
-  try { execFileSync('/usr/bin/pkill', MINE, { stdio: 'ignore' }) } catch { /* 本来就没跑 */ }
+const dir = overlayDir()
+export const FIFO = path.join(dir, 'dsh-cursor.fifo')
+// dsh-cursor-overlay.pid 由 Swift 浮层用 O_EXLOCK 独占创建与清理，Node 绝不写删，避免双进程竞争删掉活跃锁 inode；
+// dsh-cursor-overlay.launcher.pid 仅用于兼容不写 PID 的旧版浮层，由 Node 侧记录与清理。
+const PID_FILE = path.join(dir, 'dsh-cursor-overlay.pid')
+const LAUNCHER_PID_FILE = path.join(dir, 'dsh-cursor-overlay.launcher.pid')
+const uid = process.getuid?.()
+const { O_RDONLY, O_WRONLY, O_NONBLOCK, O_NOFOLLOW } = fs.constants
+
+// 只操作当前账号的普通 PID 文件和 FIFO，路径若被换成链接或其它文件则跳过。
+export function fifoOpen() {
+  let fd
+  try {
+    fd = fs.openSync(FIFO, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
+    const st = fs.fstatSync(fd)
+    if (st.uid === uid && st.isFIFO()) return fd
+  } catch {}
+  if (fd !== undefined) fs.closeSync(fd)
+  return -1
+}
+
+function readPidFile(file) {
+  let fd
+  try {
+    fd = fs.openSync(file, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+    const st = fs.fstatSync(fd)
+    if (st.uid !== uid || !st.isFile() || st.size > 16) return null
+    const raw = fs.readFileSync(fd, 'utf8').trim()
+    const pid = Number(raw)
+    if (/^[1-9]\d*$/.test(raw) && pid > 1 && pid <= 0x7fffffff) return pid
+  } catch {} finally { if (fd !== undefined) fs.closeSync(fd) }
+  return null
+}
+
+export function clearOverlayPid(pid) {
+  if (pid && readPidFile(LAUNCHER_PID_FILE) === pid) {
+    try { fs.unlinkSync(LAUNCHER_PID_FILE) } catch {}
+  }
+}
+
+// 老二进制不会自行写 PID：记在独立的 launcher 文件里，绝不碰浮层独占的 O_EXLOCK 锁文件。
+export function recordOverlayPid(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return
+  try { fs.writeFileSync(LAUNCHER_PID_FILE, String(pid) + '\n', { flag: 'wx', mode: 0o600 }) } catch {}
+}
+
+function checkOverlayPid(pid) {
+  if (pid === null) return 'stale'
+  try {
+    // comm 是可执行文件名；参数中出现浮层名的 shell、编辑器等不会匹配。
+    const row = execFileSync('/bin/ps', ['-ww', '-p', String(pid), '-o', 'uid=,comm='], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000,
+    }).trim()
+    const match = /^(\d+)\s+(.+)$/.exec(row)
+    if (match && Number(match[1]) === uid && path.basename(match[2]) === 'dsh-cursor-overlay') {
+      // 其它目录下也可能有同名程序；只信配置或安装位置对应的可执行文件。
+      if (!path.isAbsolute(match[2])) return 'stale'
+      const executable = fs.realpathSync(match[2])
+      const known = overlayBinaries.some(file => {
+        try { return fs.realpathSync(file) === executable } catch { return false }
+      })
+      return known ? 'valid' : 'stale'
+    }
+    return 'stale'
+  } catch (err) {
+    return err.status === 1 ? 'stale' : 'error'
+  }
+}
+
+function verifiedOverlayPid() {
+  const ownPid = readPidFile(PID_FILE)
+  if (ownPid !== null && checkOverlayPid(ownPid) === 'valid') return ownPid
+  const launcherPid = readPidFile(LAUNCHER_PID_FILE)
+  if (launcherPid !== null) {
+    const status = checkOverlayPid(launcherPid)
+    if (status === 'valid') return launcherPid
+    if (status === 'stale') clearOverlayPid(launcherPid) // 仅清理 Node 自己的兜底文件，绝不删浮层锁文件
+  }
+  return null
+}
+
+export function overlayRunning() {
+  const fd = fifoOpen()
+  if (fd < 0) return verifiedOverlayPid() !== null
+  fs.closeSync(fd)
+  return true
+}
+
+export function overlayState() {
+  let installed = false
+  try { fs.accessSync(OVERLAY, fs.constants.X_OK); installed = true } catch {}
+  return { installed, running: overlayRunning() }
+}
+
+export async function stopOverlay() {
+  const pid = verifiedOverlayPid()
+  const fd = fifoOpen()
+  if (fd >= 0) {
+    let sent = false
+    try { sent = fs.writeSync(fd, 'quit\n') === 5 } catch {} finally { fs.closeSync(fd) }
+    if (sent && pid) await delay(200)
+  }
+  // 在宽限期内可能已经退出、重启或换了 PID；只给本次要停且仍能核实的进程发信号。
+  if (pid && verifiedOverlayPid() === pid) {
+    try { process.kill(pid, 'SIGTERM') } catch (err) {
+      if (err.code === 'ESRCH') clearOverlayPid(pid)
+      return
+    }
+    // 从其它宿主启动的旧浮层没有 exit 回调清理记录。
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await delay(25)
+      if (verifiedOverlayPid() !== pid) break
+    }
+  }
 }
 
 // ── 系统权限 ────────────────────────────────────────────────────────────────

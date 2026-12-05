@@ -1,0 +1,20 @@
+# DSH Mac Computer Use (dsh-mac-computer-use)
+
+> DeepSeek Harness plugin for macOS desktop automation. It registers eleven desktop tools backed by the local Swift engine `dsh-cu`. The settings panel shows engine and permission status and lets the user toggle the cursor overlay.
+
+Repository and installation guide: https://github.com/OrderG-X/dsh-mac-computer-use
+Package: dsh-mac-computer-use · Author: OrderG-X · License: MIT
+
+## Tools
+
+- `desktop_apps` lists running applications. `desktop_launch` opens an application in the background by name or bundle ID.
+- `desktop_windows` lists visible windows with process IDs, window IDs and screen coordinates.
+- `desktop_screenshot` captures the main display or a window. Its result explains how to map image coordinates to screen coordinates.
+- `desktop_find_text` locates text with OCR, optionally within one process. `desktop_observe` returns a numbered accessibility-element list and an annotated window image.
+- `desktop_click` targets coordinates, OCR text or an observed element number. Coordinate clicks go to the target process by default.
+- `desktop_type` sends text and `desktop_key` sends a macOS virtual keycode with optional modifiers.
+- `desktop_scroll` scrolls by lines at a screen coordinate. `desktop_drag` drags between two screen coordinates.
+
+## Runtime
+
+Packaged releases bundle the engine and cursor overlay. Set `DSH_CU_BIN` to use a separate engine with protocol version 2. On other platforms the plugin skips desktop tool registration.

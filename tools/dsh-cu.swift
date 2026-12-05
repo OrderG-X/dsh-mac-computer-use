@@ -116,7 +116,8 @@ let ENGINE_PROTOCOL = 2
 /// 插件（getconf DARWIN_USER_TEMP_DIR）和浮层用同一个算法
 func cursorFifoPath() -> String {
     var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
-    let dir = confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 ? String(cString: buf) : NSTemporaryDirectory()
+    let dir = ProcessInfo.processInfo.environment["DSH_CU_OVERLAY_DIR"] ??
+        (confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count) > 0 ? String(cString: buf) : NSTemporaryDirectory())
     return (dir as NSString).appendingPathComponent("dsh-cursor.fifo")
 }
 let cursorFifo = cursorFifoPath()
@@ -813,21 +814,42 @@ func writePNG(_ img: CGImage, to path: String, size: CGSize? = nil) {
 var cursorOverlayOff = false
 
 /// FIFO 能以非阻塞方式打开 = 有读者 = 浮层活着、收得到指令
+func openOverlayFIFO() -> Int32 {
+    let fd = open(cursorFifo, O_WRONLY | O_NONBLOCK | O_NOFOLLOW)
+    guard fd >= 0 else { return -1 }
+    var st = stat()
+    guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFIFO, st.st_uid == getuid() else {
+        close(fd)
+        return -1
+    }
+    return fd
+}
+
 func overlayReady() -> Bool {
-    let fd = open(cursorFifo, O_WRONLY | O_NONBLOCK)
+    let fd = openOverlayFIFO()
     guard fd >= 0 else { return false }
     close(fd)
     return true
 }
 
 func overlayRunning() -> Bool {
-    let probe = Process()
-    probe.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-    probe.arguments = ["-U", String(getuid()), "-f", "dsh-cursor-overlay"]   // 只认自己账号的，别的账号开着浮层不算
-    probe.standardOutput = FileHandle.nullDevice
-    probe.standardError = FileHandle.nullDevice
-    try? probe.run(); probe.waitUntilExit()
-    return probe.terminationStatus == 0
+    let file = URL(fileURLWithPath: cursorFifo).deletingLastPathComponent().appendingPathComponent("dsh-cursor-overlay.pid")
+    let fd = open(file.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW)
+    guard fd >= 0 else { return false }
+    defer { close(fd) }
+    var st = stat()
+    var data = [UInt8](repeating: 0, count: 16)
+    guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG, st.st_uid == getuid(),
+          st.st_size > 0, st.st_size <= data.count else { return false }
+    let count = read(fd, &data, data.count)
+    guard count > 0, let pid = Int32(String(decoding: data.prefix(count), as: UTF8.self)
+        .trimmingCharacters(in: .whitespacesAndNewlines)), pid > 1 else { return false }
+    var info = proc_bsdinfo()
+    let size = Int32(MemoryLayout.size(ofValue: info))
+    var executable = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+    return proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size && info.pbi_uid == getuid() &&
+        proc_pidpath(pid, &executable, UInt32(executable.count)) > 0 &&
+        URL(fileURLWithPath: String(cString: executable)).lastPathComponent == "dsh-cursor-overlay"
 }
 
 /// 浮层没在跑就拉起来（跟插件里的 ensureCursor 一个意思，让命令行单独用也有特效）
@@ -837,7 +859,6 @@ func ensureOverlay() {
     if !overlayRunning() {
         let bin = NSString(string: "~/.dsh/bin/dsh-cursor-overlay").expandingTildeInPath
         guard FileManager.default.isExecutableFile(atPath: bin) else { return }
-        try? FileManager.default.removeItem(atPath: cursorFifo)   // 进程被 kill 后残留的，清掉
         let p = Process()
         p.executableURL = URL(fileURLWithPath: bin)
         p.arguments = ["--fifo", cursorFifo]                      // 明着传：旧版浮层默认还是 /tmp 下那个公用路径
@@ -853,10 +874,9 @@ func ensureOverlay() {
 
 func overlayPing(_ cmd: String) {
     guard !cursorOverlayOff else { return }
-    let fifo = cursorFifo
     // 关键：O_NONBLOCK。FIFO 没读者时普通 open 会**永久阻塞**，
     // 之前就是这样把整个点击卡超时的。没读者就直接跳过，绝不能拖慢操作。
-    let fd = open(fifo, O_WRONLY | O_NONBLOCK)
+    let fd = openOverlayFIFO()
     guard fd >= 0 else { return }
     var bytes = Array((cmd + "\n").utf8)
     _ = write(fd, &bytes, bytes.count)

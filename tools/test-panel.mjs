@@ -1,168 +1,295 @@
-/**
- * DSH 设置卡（plugin/panel.js + setup.js）和「显示光标」开关的测试。
- *
- *   node tools/test-panel.mjs
- *
- * 用一个假的 dsh-cu（只把参数记下来）和临时配置文件，不碰真设置、不真去点屏幕、不拉起光标浮层。
- * 唯一的副作用：「关光标」会结束正在跑的光标浮层（下次操作它自己会起来）。
- * 权限那一项会真跑一次 osascript：查到的是跑这个脚本的应用的权限，只验格式。
- */
-
-import assert from 'node:assert'
+// 真实 HTTP 路由；DSH 两代宿主身份、权限查询和命令行引擎都由测试提供。
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import fs from 'node:fs'
-import os from 'node:os'
-import path from 'node:path'
 import http from 'node:http'
-
-const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cu-test-'))
-const argLog = path.join(tmp, 'args.log')
-const fakeBin = path.join(tmp, 'dsh-cu')
-fs.writeFileSync(fakeBin, `#!/bin/sh
-if [ "$1" = version ]; then echo 2; exit 0; fi
-if [ "$1" = features ]; then echo window-shot; exit 0; fi
-echo "$@" >> "${argLog}"
-if [ "$1" = winlist ]; then printf '1\\t2\\tFinder\\t\\t0,0 100×100\\n3\\t4\\tNotes\\tx\\t10,10 200×200\\n'; fi
-`, { mode: 0o755 })
-process.env.DSH_CU_BIN = fakeBin
-process.env.DSH_CU_CONFIG = path.join(tmp, 'config.json')
-process.env.DSH_CU_OVERLAY = path.join(tmp, 'no-overlay')
+import path from 'node:path'
+import { after, test } from 'node:test'
+import { runInNewContext } from 'node:vm'
+import { tmp, overlay, fifo, pidFile, launcherPidFile, signalTargets, signals } from './test-fixture.mjs'
 
 const { panelHandler, PANEL_ROUTE } = await import('../plugin/panel.js')
-const { readConfig } = await import('../plugin/setup.js')
-const plugin = await import('../plugin/index.js')
+const { overlayState, stopOverlay, readConfig, clearOverlayPid, recordOverlayPid } = await import('../plugin/setup.js')
+const { apply } = await import('../plugin/index.js')
 
-// 插件 apply：假 ctx，把工具和路由收下来
-const tools = {}
-let route = null
-plugin.apply({
-  tools: { register: (t) => { tools[t.name] = t } },
-  get: () => null,
-  inject: (deps, cb) => cb({
-    effect: (fn) => fn(),
-    webServer: { register: (r) => { route = r }, getOrigin: () => `http://127.0.0.1:${port}` },
+let peer, connection, subConnection, route
+const tools = new Map()
+const origin = () => `http://127.0.0.1:${server.address().port}`
+apply({
+  tools: { register: (t) => tools.set(t.name, t) },
+  get: (name) => name === 'connection' ? connection : undefined,
+  inject: (_deps, cb) => cb({
+    effect: (fn) => fn(), get: () => subConnection,
+    webServer: { register: (r) => { route = r }, getOrigin: origin },
   }),
 })
+const server = http.createServer((req, res) => route.handler(req, res, peer))
+server.listen(0, '127.0.0.1')
+await once(server, 'listening')
+after(() => new Promise(resolve => server.close(resolve)))
 
-let port = 0
-const server = http.createServer(panelHandler({ origin: () => `http://127.0.0.1:${port}` }))
-await new Promise((r) => server.listen(0, '127.0.0.1', r))
-port = server.address().port
-
-const req = (method, body, headers = {}) => new Promise((resolve, reject) => {
-  const data = body === undefined ? undefined : JSON.stringify(body)
-  const r = http.request({
-    host: '127.0.0.1', port, path: PANEL_ROUTE, method,
-    headers: { ...(data ? { 'content-type': 'application/json' } : {}), ...headers },
-  }, (res) => {
-    let acc = ''
-    res.on('data', (d) => { acc += d })
-    res.on('end', () => resolve({ status: res.statusCode, body: acc ? JSON.parse(acc) : null }))
+async function request(method = 'GET', body, headers = {}) {
+  const res = await fetch(origin() + PANEL_ROUTE, {
+    method, body: body === undefined ? undefined : JSON.stringify(body),
+    headers: { ...(body === undefined ? {} : { 'content-type': 'application/json' }), ...headers },
   })
-  r.on('error', reject)
-  if (data) r.write(data)
-  r.end()
-})
-
-// 动作前后各查一次窗口清单（winlist），取最后一条不是 winlist 的
-const lastArgs = () => fs.readFileSync(argLog, 'utf8').trim().split('\n').filter((l) => !l.startsWith('winlist')).pop()
-
-const results = []
-const check = async (name, fn) => {
-  try { await fn(); results.push(`✓ ${name}`) } catch (e) { results.push(`❌ ${name}: ${e.message}`) }
+  return { status: res.status, body: await res.json() }
 }
+const off = { action: 'cursor', on: false }
+const owner = { principal: { kind: 'owner' } }
 
-try {
-  await check('插件挂上了 11 个工具和设置页路由', async () => {
-    assert.equal(Object.keys(tools).length, 11)
-    assert.equal(route && route.path, PANEL_ROUTE)
-    assert.equal(route.kind, 'exact')
-  })
-
-  await check('读状态：找到命令行、数出窗口、权限有格式、光标默认开', async () => {
-    const { status, body } = await req('GET')
-    assert.equal(status, 200)
-    assert.equal(body.platform, 'darwin')
+test('设置路由要求宿主鉴权，读状态使用隔离的引擎和权限数据', async () => {
+  assert.equal(route.kind, 'exact')
+  assert.equal(route.path, PANEL_ROUTE)
+  assert.equal(route.auth, 'required')
+  const { status, body } = await request()
+  assert.equal(status, 200)
+  assert.equal(body.showCursor, true)
+  assert.match(body.installCmd, /install\.sh/)
+  assert.equal(body.platform, process.platform)
+  if (process.platform === 'darwin') {
     assert.deepEqual(body.bin, { source: 'env', outdated: false })
     assert.equal(body.windows, 2)
-    assert.ok(['boolean', 'object'].includes(typeof body.perms.screen))
-    assert.ok(['boolean', 'object'].includes(typeof body.perms.ax))
-    assert.equal(typeof body.overlay.installed, 'boolean')
-    assert.equal(body.showCursor, true)
-    assert.match(body.installCmd, /install\.sh/)
-  })
+    assert.deepEqual(body.perms, { screen: true, ax: false })
+    assert.deepEqual(body.overlay, { installed: false, running: false })
+  }
+})
 
-  await check('光标开着：点击不带 --no-cursor', async () => {
-    await tools.desktop_click.execute({ pid: 1, x: 5, y: 6 })
-    assert.match(lastArgs(), /^clickat 1 5 6$/)
-  })
-
-  await check('点完回报窗口变化', async () => {
-    const r = await tools.desktop_click.execute({ pid: 1, x: 5, y: 6 })
-    assert.match(r.text, /之后：窗口没变化$/)
-    const w = (pid, windowId, title, app = 'App') => ({ pid, windowId, title, app })
-    const { windowChanges } = plugin
-    assert.equal(windowChanges([w(1, 2, 'a')], [w(1, 2, 'a')], 1), '之后：窗口没变化')
-    assert.equal(windowChanges([w(1, 2, 'a')], [w(1, 2, 'a'), w(1, 3, '存储')], 1), '之后：新开了窗口「存储」')
-    assert.equal(windowChanges([w(1, 2, 'a')], [w(1, 2, 'b')], 1), '之后：标题「a」→「b」')
-    assert.equal(windowChanges([w(1, 2, 'a')], [], 1), '之后：窗口「a」不见了（关了或最小化）')
-    assert.equal(windowChanges([], [w(9, 5, '', 'Safari')], 1), '之后：Safari 弹出了窗口（Safari）')
-    assert.equal(windowChanges([w(9, 5, 'x')], [w(9, 5, 'y')], 1), '之后：窗口没变化') // 别的应用改标题不算
-    const bar = { pid: 9, windowId: 6, title: '', app: 'Google Chrome', width: 123, height: 22 }
-    assert.equal(windowChanges([], [bar], 1), '之后：窗口没变化') // Chrome 左下角的网址条一闪而过，不算
-    assert.equal(windowChanges([{ ...bar, pid: 1 }], [], 1), '之后：窗口没变化')
-    assert.equal(windowChanges([], [{ ...bar, width: 420, height: 260 }], 1), '之后：Google Chrome 弹出了窗口（Google Chrome）') // 没标题但够大：照报
-  })
-
-  await check('关光标：写进配置，点击带 --no-cursor', async () => {
-    const r = await req('POST', { action: 'cursor', on: false })
-    assert.equal(r.body.showCursor, false)
-    assert.equal(readConfig().showCursor, false)
-    await tools.desktop_click.execute({ pid: 1, x: 5, y: 6 })
-    assert.match(lastArgs(), /--no-cursor/)
-  })
-
-  await check('再打开：不再带 --no-cursor', async () => {
-    const r = await req('POST', { action: 'cursor', on: true })
-    assert.equal(r.body.showCursor, true)
-    await tools.desktop_click.execute({ pid: 1, x: 5, y: 6 })
-    assert.doesNotMatch(lastArgs(), /--no-cursor/)
-  })
-
-  await check('openSettings 只认两个面板', async () => {
-    assert.equal((await req('POST', { action: 'openSettings', pane: 'camera' })).status, 400)
-  })
-
-  await check('把门：跨站 Origin 拒', async () => {
-    assert.equal((await req('GET', undefined, { origin: 'https://evil.example' })).status, 403)
-    assert.equal((await req('POST', { action: 'cursor', on: false }, { origin: 'https://evil.example' })).status, 403)
+test('0.2.3 优先检查 peer，只放行 owner，拒绝跨站且无设置副作用', async () => {
+  connection = { requestRejection: () => 401 }
+  try {
+    peer = owner
+    assert.equal((await request()).status, 200)
+    for (const headers of [
+      { origin: 'https://other.example' }, { origin: 'null' }, { 'sec-fetch-site': 'cross-site' },
+      { 'sec-fetch-site': 'same-site', origin: origin() },
+    ]) assert.equal((await request('POST', off, headers)).status, 403)
+    for (peer of [null, {}, { principal: { kind: 'agent' } }]) {
+      assert.equal((await request('POST', off)).status, 403)
+    }
     assert.equal(readConfig().showCursor, true)
-  })
+  } finally { peer = connection = undefined }
+})
 
-  await check('把门：自己的 Origin 放行', async () => {
-    assert.equal((await req('GET', undefined, { origin: `http://127.0.0.1:${port}` })).status, 200)
-    assert.equal((await req('GET', undefined, { origin: `http://localhost:${port}` })).status, 200)
-  })
+test('0.2.2 读取 ctx 或 sub 的 connection，保留 401/403，接口损坏则拒绝', async () => {
+  try {
+    for (const status of [401, 403]) {
+      let seen
+      connection = { requestRejection: (req) => { seen = req; return status } }
+      assert.equal((await request('POST', off)).status, status)
+      assert.equal(seen.url, PANEL_ROUTE)
+    }
+    connection = undefined
+    subConnection = { requestRejection: () => 401 }
+    assert.equal((await request()).status, 401)
+    subConnection = { requestRejection: req => req.headers.cookie === 'session=test-owner' ? null : 401 }
+    const cookie = 'session=test-owner'
+    assert.equal((await request('GET', undefined, { origin: 'dsh-app://app', cookie })).status, 200)
+    assert.equal((await request('POST', off, { 'sec-fetch-site': 'cross-site', cookie })).status, 403)
+    for (subConnection of [{}, { requestRejection: () => { throw Error('unavailable') } }]) {
+      assert.equal((await request('POST', off)).status, 403)
+    }
+    assert.equal(readConfig().showCursor, true)
+  } finally { connection = subConnection = undefined }
+})
 
-  await check('把门：Host 不是本机（DNS 重绑定）拒', async () => {
-    assert.equal((await req('GET', undefined, { host: 'evil.example' })).status, 403)
-  })
-
-  await check('把门：POST 不是 JSON 拒', async () => {
-    const code = await new Promise((resolve) => {
-      const q = http.request({ host: '127.0.0.1', port, path: PANEL_ROUTE, method: 'POST', headers: { 'content-type': 'text/plain' } },
-        (res) => { res.resume(); res.on('end', () => resolve(res.statusCode)) })
-      q.end('{"action":"cursor","on":false}')
-    })
-    assert.equal(code, 415)
-  })
-
-  await check('不认识的 action', async () => {
-    assert.equal((await req('POST', { action: 'nuke' })).status, 400)
-  })
-} finally {
-  server.close()
-  fs.rmSync(tmp, { recursive: true, force: true })
+// 直接提供传输层地址，覆盖远程连接；不能让 HTTP 客户端自己指定 peer 或地址。
+async function transport({ host, from, remote = '192.0.2.1', peer, connection }) {
+  const handler = panelHandler({ origin, connection })
+  const req = { method: 'GET', headers: { host, origin: from }, socket: { remoteAddress: remote } }
+  let status
+  await handler(req, { writeHead: (code) => { status = code }, end() {} }, peer)
+  return status
 }
 
-console.log(results.join('\n'))
-if (results.some((r) => r.startsWith('❌'))) process.exit(1)
+test('远程 owner 可同 Host 或同 Origin；桌面壳限回环，旧宿主只接受本机请求', async () => {
+  const host = 'dsh.example'
+  assert.equal(await transport({ host, from: 'https://dsh.example', peer: owner }), 200)
+  assert.equal(await transport({ host, from: origin(), peer: owner }), 200)
+  assert.equal(await transport({ host, from: 'dsh-app://app', peer: owner }), 403)
+  assert.equal(await transport({ host, from: origin() }), 403)
+  assert.equal(await transport({ host, remote: '127.0.0.1' }), 403)
+  assert.equal(await transport({ host: 'localhost' }), 403)
+  assert.equal(await transport({ host: 'localhost', remote: '::1', connection: () => { throw Error() } }), 403)
+  for (peer of [owner, undefined]) {
+    assert.equal((await request('GET', undefined, { origin: 'dsh-app://app' })).status, 200)
+  }
+  assert.equal((await request('GET', undefined, { origin: origin().replace('127.0.0.1', 'localhost') })).status, 200)
+  assert.equal((await request('POST', off, { 'sec-fetch-site': 'cross-site' })).status, 403)
+  assert.equal((await request('POST', off, { origin: 'https://other.example' })).status, 403)
+})
+
+test('设置开关可写，非 JSON、未知动作和面板不执行', async () => {
+  assert.equal((await request('POST', off, { 'content-type': 'text/plain' })).status, 415)
+  assert.equal((await request('POST', off, { 'content-type': 'application/json-patch+json' })).status, 415)
+  assert.equal((await request('POST', { action: 'unknown' })).status, 400)
+  assert.equal((await request('POST', { action: 'openSettings', pane: 'camera' })).status, 400)
+  assert.equal((await request('POST', off)).body.showCursor, false)
+  assert.equal(readConfig().showCursor, false)
+  assert.equal((await request('POST', { ...off, on: true })).body.showCursor, true)
+  assert.equal(readConfig().showCursor, true)
+})
+
+test('设置卡在两代宿主的网页和桌面来源下，读取和保存均携带同源凭证', async () => {
+  const client = fs.readFileSync(new URL('../plugin/client.js', import.meta.url), 'utf8')
+  try {
+    for (peer of [owner, undefined]) {
+      for (const from of [origin(), 'dsh-app://app']) {
+        connection = { requestRejection: req => req.headers.cookie === 'session=owner' ? null : 401 }
+        const requests = []
+        let card, change, initial = true
+        // 挂载实际注册的设置卡，只替代宿主提供的 React hooks、定时器和传输层。
+        const react = {
+          createElement(type, props) {
+            if (type === 'input' && props.role === 'switch') change = props.onChange
+            if (typeof type === 'function') return type(props)
+          },
+          useState(value) {
+            if (initial) { value = { platform: 'darwin', showCursor: true }; initial = false }
+            return [value, () => {}]
+          },
+          useEffect: effect => effect(), useRef: current => ({ current }), useCallback: cb => cb,
+        }
+        const load = ({ factory }) => factory(id => id === 'react' ? react : null).apply({
+          effect: cb => cb(), slots: { register: (_slot, component) => { card = component } },
+        })
+        runInNewContext(client, {
+          window: { __ModuleLoader__: { load } }, setInterval() {},
+          fetch(url, options) {
+            assert.equal(url, PANEL_ROUTE)
+            assert.equal(options.credentials, 'same-origin')
+            const response = fetch(origin() + url, { ...options, headers: { ...options.headers, origin: from, cookie: 'session=owner' } })
+            requests.push({ options, response })
+            return response
+          },
+        })
+        card({ view: 'page' })
+        await change({ target: { checked: false } })
+        assert.equal(requests.length, 2)
+        assert.equal(requests[0].options.cache, 'no-store')
+        assert.equal(requests[1].options.method, 'POST')
+        assert.equal(requests[1].options.headers['content-type'], 'application/json')
+        assert.deepEqual(JSON.parse(requests[1].options.body), off)
+        for (const { response } of requests) assert.equal((await response).status, 200)
+        assert.equal(readConfig().showCursor, false)
+      }
+    }
+  } finally {
+    connection = peer = undefined
+    await request('POST', { ...off, on: true })
+  }
+})
+
+test('进程源代码禁止按名称扫描或批量停止', () => {
+  for (const file of ['plugin/index.js', 'plugin/setup.js', 'tools/dsh-cu.swift', 'cursor/cursor-overlay.swift']) {
+    assert.doesNotMatch(fs.readFileSync(new URL('../' + file, import.meta.url), 'utf8'), /\b(?:pkill|killall|pgrep)\b/, file)
+  }
+})
+
+test('普通文件、符号链接和非法 PID 不会收到光标指令或信号', async () => {
+  const target = path.join(tmp, 'untouched')
+  fs.writeFileSync(target, 'untouched')
+  for (const link of [false, true]) {
+    if (link) fs.symlinkSync(target, fifo)
+    else fs.writeFileSync(fifo, 'untouched')
+    for (const value of ['-1', '0', '1', '2x', '2147483648']) {
+      fs.writeFileSync(pidFile, value)
+      await stopOverlay()
+      assert.equal(overlayState().running, false)
+    }
+    assert.equal(fs.readFileSync(fifo, 'utf8'), 'untouched')
+    fs.unlinkSync(fifo)
+  }
+  fs.unlinkSync(pidFile)
+  fs.symlinkSync(target, pidFile)
+  await stopOverlay()
+  assert.equal(fs.readFileSync(target, 'utf8'), 'untouched')
+  fs.unlinkSync(pidFile)
+  assert.deepEqual(signals, [])
+})
+
+test('PID 被其它程序复用时，命令行参数即使含浮层名也不能收到信号', async () => {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 300)', overlay])
+  const exited = once(child, 'exit')
+  // 信号守卫仅授权这个测试子进程，可以从真实退出状态识别误杀。
+  signalTargets.add(child.pid)
+  fs.writeFileSync(pidFile, String(child.pid))
+  await stopOverlay()
+  assert.deepEqual(await exited, [0, null])
+  assert.deepEqual(signals, [])
+  fs.writeFileSync(launcherPidFile, String(child.pid))
+  await stopOverlay()
+  assert.equal(fs.existsSync(launcherPidFile), false)
+  // Swift 独占的 O_EXLOCK 锁文件绝不能被 Node 侧清理或删除
+  fs.writeFileSync(pidFile, String(child.pid))
+  clearOverlayPid(child.pid)
+  await stopOverlay()
+  assert.equal(fs.existsSync(pidFile), true)
+  fs.unlinkSync(pidFile)
+  signalTargets.delete(child.pid)
+})
+
+test('旧版浮层由插件记录 PID，优先 FIFO quit；无 FIFO 时只对已核实的 PID 发 TERM，且绝不误删浮层独占锁文件', { skip: process.platform !== 'darwin' }, async () => {
+  // 私有原生替身与真实浮层同名，只有 FIFO 和 8 秒寿命，没有 GUI，也不写 PID。
+  const src = path.join(tmp, 'overlay.c')
+  fs.writeFileSync(src, `#include <sys/stat.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  alarm(8);
+  if (argc == 2) { usleep(300000); return 0; }
+  if (argc < 3) { pause(); return 1; }
+  if (mkfifo(argv[2], 0600)) return 2;
+  FILE *in = fdopen(open(argv[2], O_RDWR), "r");
+  char line[512];
+  while (fgets(line, sizeof(line), in)) {
+    if (!strcmp(line, "quit\\n")) { unlink(argv[2]); return 0; }
+  }
+  return 3;
+}`)
+  const cc = spawnSync('/usr/bin/cc', [src, '-o', overlay], { encoding: 'utf8' })
+  assert.equal(cc.status, 0, cc.stderr)
+  await tools.get('desktop_scroll').execute({ pid: 41, x: 0, y: 0, dy: 1 })
+  const started = Number(fs.readFileSync(launcherPidFile, 'utf8').trim())
+  assert.ok(started > 1)
+  assert.equal(fs.existsSync(pidFile), false)
+  assert.equal(overlayState().running, true)
+  await stopOverlay()
+  assert.deepEqual(signals, [])
+  assert.equal(overlayState().running, false)
+  assert.equal(fs.existsSync(launcherPidFile), false)
+  assert.equal(fs.existsSync(fifo), false)
+
+  const otherDir = path.join(tmp, 'other')
+  fs.mkdirSync(otherDir)
+  const otherBin = path.join(otherDir, path.basename(overlay))
+  fs.copyFileSync(overlay, otherBin)
+  const decoy = spawn(otherBin, ['wait'])
+  const decoyExit = once(decoy, 'exit')
+  signalTargets.add(decoy.pid)
+  fs.writeFileSync(pidFile, String(decoy.pid))
+  await stopOverlay()
+  assert.deepEqual(await decoyExit, [0, null])
+  assert.deepEqual(signals, [])
+  fs.unlinkSync(pidFile)
+  signalTargets.delete(decoy.pid)
+
+  const child = spawn(overlay, [])
+  const exited = once(child, 'exit')
+  signalTargets.add(child.pid)
+  // 浮层自有锁文件可被识别并精准发 TERM，但 Node 侧不 unlink 它（由浮层自身 atexit 清理）
+  fs.writeFileSync(pidFile, String(child.pid))
+  recordOverlayPid(child.pid)
+  assert.equal(overlayState().running, true)
+  await stopOverlay()
+  assert.deepEqual(await exited, [null, 'SIGTERM'])
+  assert.deepEqual(signals, [[child.pid, 'SIGTERM']])
+  assert.equal(fs.existsSync(pidFile), true)
+  assert.equal(fs.existsSync(launcherPidFile), false)
+  fs.unlinkSync(pidFile)
+  assert.equal(overlayState().running, false)
+  signalTargets.delete(child.pid)
+})

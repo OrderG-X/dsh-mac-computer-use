@@ -6,6 +6,9 @@
   "license": "MIT",
   "author": "OrderG-X",
   "homepage": "https://github.com/OrderG-X/dsh-mac-computer-use",
+  "keywords": [
+    "dsh", "deepseek-harness", "dsh-plugin", "macos", "computer-use", "ocr", "desktop-automation"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/OrderG-X/dsh-mac-computer-use.git",
@@ -19,6 +22,7 @@
     "./locale/*.json": "./locale/*.json"
   },
   "scripts": {
+    "test": "node --test ../tools/test-panel.mjs ../tools/test-tools.mjs",
     "prepack": "node ../tools/build-bin.mjs"
   },
   "files": [
