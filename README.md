@@ -132,7 +132,7 @@ dsh-cu observe <pid>              # 截图 + 编号
 dsh-cu find "登录"                 # OCR 找文字 → 坐标
 dsh-cu clickat <pid> <x> <y>      # 点（默认不动真实鼠标）
 dsh-cu type <pid> "你好"           # 输入
-dsh-cu selftest                   # 全链路自检（见 tools/selftest.sh）
+./tools/selftest.sh               # 全链路自检（加 --click 额外测真实点击）
 ```
 
 ---

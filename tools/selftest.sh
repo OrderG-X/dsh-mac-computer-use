@@ -6,7 +6,15 @@
 
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
-CU="$HERE/dsh-cu"
+CU=""
+for cand in "${DSH_CU_BIN:-}" "$HERE/../plugin/bin/dsh-cu" "$HOME/.dsh/bin/dsh-cu" "$(command -v dsh-cu 2>/dev/null || true)" "$HERE/dsh-cu"; do
+  if [ -n "$cand" ] && [ -x "$cand" ]; then CU="$cand"; break; fi
+done
+if [ -z "$CU" ]; then
+  echo "❌ 找不到可执行的 dsh-cu（请先运行 ./install.sh 或通过 DSH_CU_BIN 指定路径）" >&2
+  exit 1
+fi
+echo "使用引擎：$CU"
 PASS=0; FAIL=0
 
 ok()   { echo "  ✅ $1"; PASS=$((PASS+1)); }
@@ -92,7 +100,7 @@ if [ "${1:-}" = "--click" ]; then
     "$CU" shot --out /tmp/dsh-cu-calc.png >/dev/null 2>&1
     ANS=$("$CU" find "15" --file /tmp/dsh-cu-calc.png 2>&1 | head -1)
     if echo "$ANS" | grep -q "15"; then ok "计算器显示 15 —— 点击链路通了"; else echo "  ⚠️  截图里没 OCR 到 15，人工看一眼 /tmp/dsh-cu-calc.png（结果：${ANS}）"; fi
-    pkill -x Calculator 2>/dev/null
+    if [ -n "${PID:-}" ]; then kill "$PID" 2>/dev/null || true; fi
   fi
 else
   echo "  ⏭  加 --click 才会做真实点击"
