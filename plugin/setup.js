@@ -44,7 +44,7 @@ export const INSTALL_CMD = 'git clone https://github.com/OrderG-X/dsh-mac-comput
 export const UPDATE_CMD = 'cd ~ && { [ -d dsh-mac-computer-use ] || git clone https://github.com/OrderG-X/dsh-mac-computer-use.git; } && cd dsh-mac-computer-use && git pull --ff-only && ./install.sh'
 
 /** 协议号不变的引擎增强（dsh-cu features）。缺了不拦着用，只在设置页提示「引擎可以更新」 */
-export const ENGINE_FEATURES = ['window-shot']
+export const ENGINE_FEATURES = ['window-shot', 'serve-v3']
 
 /** 找不到二进制时的报错：必须自带公开安装步骤，不能只有本机才看得懂的路径提示。 */
 export const INSTALL_HINT = [
@@ -212,18 +212,21 @@ const PERM_JXA = [
 let permCache = { at: 0, value: null }
 
 /** @returns {Promise<{ screen: boolean|null, ax: boolean|null }>} null = 查不出来 */
-export function permissions(maxAgeMs = 5000) {
-  if (permCache.value && Date.now() - permCache.at < maxAgeMs) return Promise.resolve(permCache.value)
-  return new Promise((resolve) => {
-    execFile('/usr/bin/osascript', ['-l', 'JavaScript', '-e', PERM_JXA], { timeout: 5000 }, (err, out) => {
-      let value = { screen: null, ax: null }
-      if (!err) {
-        try { const p = JSON.parse(String(out).trim()); value = { screen: !!p.screen, ax: !!p.ax } } catch {}
-      }
-      permCache = { at: Date.now(), value }
-      resolve(value)
+export async function permissions(maxAgeMs = 5000, bin = findBin()?.path) {
+  if (permCache.value && permCache.bin === bin && Date.now() - permCache.at < maxAgeMs) return permCache.value
+  const probe = (file, args) => new Promise(resolve => {
+    execFile(file, args, { timeout: 5000 }, (err, out) => {
+      try { resolve(err ? null : JSON.parse(String(out))) } catch { resolve(null) }
     })
   })
+  const status = bin && await probe(bin, ['status'])
+  const p = status?.engineProtocol === '2'
+    ? { screen: status.screenRecording, ax: status.accessibility, sessionState: status.sessionState }
+    : await probe('/usr/bin/osascript', ['-l', 'JavaScript', '-e', PERM_JXA])
+  const value = { engineProtocol: status?.engineProtocol ?? null, screen: typeof p?.screen === 'boolean' ? p.screen : null,
+    ax: typeof p?.ax === 'boolean' ? p.ax : null, sessionState: p?.sessionState || 'unknown' }
+  permCache = { bin, at: Date.now(), value }
+  return value
 }
 
 export const SETTINGS_PANES = {

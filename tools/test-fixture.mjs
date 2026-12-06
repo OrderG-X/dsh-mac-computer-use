@@ -25,14 +25,55 @@ fs.writeFileSync(bin, `#!/usr/bin/env node
 const fs = require('node:fs')
 const args = process.argv.slice(2)
 fs.appendFileSync(process.env.DSH_TEST_ARGS, JSON.stringify(args) + '\\n')
-switch (args[0]) {
+if (process.env.DSH_TEST_HOLD === args[0]) {
+  setTimeout(() => { fs.appendFileSync(process.env.DSH_TEST_ARGS, JSON.stringify(['late-write',args[0]]) + '\\n') }, 750)
+} else if (args[1] === 'split-utf8' || args[1] === 'split-error') {
+  const stream = args[1] === 'split-error' ? process.stderr : process.stdout
+  const bytes = Buffer.from('验证中文')
+  stream.write(bytes.subarray(0, 2))
+  setTimeout(() => { stream.write(bytes.subarray(2)); process.exitCode = args[1] === 'split-error' ? 1 : 0 }, 25)
+} else switch (args[0]) {
   case 'version': console.log(process.env.DSH_TEST_PROTOCOL || '2'); break
-  case 'features': console.log('window-shot'); break
+  case 'features': console.log(process.env.DSH_TEST_OLD ? 'window-shot' : 'window-shot\\nserve-v3'); break
+  case 'status': console.log(JSON.stringify({engineProtocol:'2', accessibility:false, screenRecording:true, sessionState:'unlocked'})); break
+  case 'serve': {
+    const snapshots = new Map()
+    let counter = 0
+    const record = (...args) => fs.appendFileSync(process.env.DSH_TEST_ARGS, JSON.stringify(args) + '\\n')
+    require('node:readline').createInterface({input:process.stdin}).on('line', line => {
+      const q = JSON.parse(line)
+      record('request', q)
+      const ok = fields => console.log(JSON.stringify({ id:q.id, ok:true, ...fields }))
+      const fail = code => console.log(JSON.stringify({ id:q.id, ok:false, code, error:code }))
+      if (q.query === 'null-reply') return console.log('null')
+      if (q.op === 'status') return ok({ engineProtocol:'2', caps:['window-shot','serve-v3'], sessionState:'unlocked', accessibility:true, screenRecording:false })
+      if (q.pid === 99) return fail('SESSION_LOCKED')
+      if (q.op === 'observe') {
+        const snapshotId = 's' + ++counter, windowId = q.windowId || 53
+        snapshots.set(q.session, {snapshotId,windowId})
+        if (q.mode === 'marks') { record('windowCapture'); fs.writeFileSync(q.out, 'mock image') }
+        const sparse = q.pid === 55
+        if (sparse) record('memoryOCR')
+        return ok({ snapshotId, windowId, refs:['r1','r2'], text:'snapshotId=' + snapshotId + (sparse ? ' source=ocr\\n[o1] «Canvas» @14,21' : ' source=ax\\n[r1] AXButton «OK» @14,21\\n[r2] AXTextField value=••••') })
+      }
+      if (q.op === 'act') {
+        const s = snapshots.get(q.session)
+        if ((q.ref || q.index) && (!s || (q.snapshotId && q.snapshotId !== s.snapshotId) || (q.windowId && q.windowId !== s.windowId) || q.ref === 'r999')) return fail('STALE_REF')
+        record('input', q.action || 'press', q.ref || q.index || [q.x,q.y])
+        if (q.value === 'disconnect-test') process.exit(3)
+        return ok({ text:'[+] Added\\n[~] value=••••\\n[-] Removed\\n窗口没变化' })
+      }
+      if (q.op === 'menu') { record('menuAction',q.path); return ok({text:'已执行菜单'}) }
+      fail('UNKNOWN_OP')
+    })
+    break
+  }
   case 'winlist': console.log('41\\t53\\tFinder\\tWork\\t-10,20 100×100\\n42\\t54\\tNotes\\tDraft\\t10,10 200×200'); break
   case 'apps': console.log('41\\tFinder\\tcom.apple.finder'); break
   case 'find':
     if (args[1] === 'missing') process.exit(2)
     if (args[1] === 'error') { console.error('mock OCR error'); process.exit(1) }
+    if (args[1] === 'duplicate') console.log('0\\t1,2\\t0.99\\t查询')
     console.log('1\\t14.3,20.8\\t0.98\\t查询'); break
   case 'shot':
   case 'observe': {
