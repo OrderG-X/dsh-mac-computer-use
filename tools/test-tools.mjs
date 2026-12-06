@@ -5,6 +5,7 @@ import path from 'node:path'
 import { after, test } from 'node:test'
 import { bin, calls, tmp } from './test-fixture.mjs'
 
+const {runBatch} = await import('../plugin/workflows.js')
 const { apply, windowChanges } = await import('../plugin/index.js')
 const { writeConfig } = await import('../plugin/setup.js')
 const tools = new Map()
@@ -31,9 +32,9 @@ const tool = (name) => tools.get('desktop_' + name)
 const run = (name, args = {}) => tool(name).execute(args)
 const last = (cmd) => calls().filter(([name]) => name === cmd).at(-1)
 
-test('macOS 注册 14 个工具及参数契约，Linux/Windows 只挂设置路由', () => {
+test('macOS 注册 16 个工具及参数契约，Linux/Windows 只挂设置路由', () => {
   const required = {
-    status: [], menu: ['pid','path'], fill: ['pid'], apps: [], windows: [], screenshot: [], click: ['pid'], observe: ['pid'], find_text: ['text'],
+    wait:['pid'], batch:['pid','steps'], status: [], menu: ['pid','path'], fill: ['pid'], apps: [], windows: [], screenshot: [], click: ['pid'], observe: ['pid'], find_text: ['text'],
     type: ['pid', 'text'], launch: ['target'], scroll: ['pid', 'x', 'y', 'dy'],
     drag: ['pid', 'x1', 'y1', 'x2', 'y2'], key: ['pid', 'keycode'],
   }
@@ -299,4 +300,215 @@ test('超额 PNG 回退换行、容量和过期清理保留显式 output', async
   assert.equal(fs.readdirSync(path.dirname(latest)).length,13)
   assert.equal(fs.readFileSync(promoted,'utf8'),'mock image')
   assert.equal(fs.readFileSync(dest,'utf8'),'mock image')
+})
+
+test('等待和批处理完整预校验，坏的最后一步也不会启动引擎', async () => {
+  const before = calls()
+  const badWaits = [{}, {query:'q',text:'t'}, {ref:'r1'}, {ref:'r1',state:{}}, {query:' '}, {text:'abc',snapshotId:'s1'},
+    {query:'q',gone:'false'}, {newWindow:false}, {newWindow:true,gone:true}, {query:'x',timeoutMs:60001},
+    {ref:'r2',state:{selected:1}}, {ref:'o1',state:{enabled:true}}, {ref:'r1',state:{typo:false}}]
+  for (const w of badWaits) await assert.rejects(run('wait',{pid:41,...w}),/INVALID_REQUEST/)
+  for (const s of [...badWaits.map(w=>({...w,op:'wait'})), {op:'key',keycode:65536},{op:'key',keycode:2,flags:['other']},
+    {op:'scroll',x:0,y:1,dy:1.5},{op:'type',text:1},{op:'click',ref:'r1',x:1,y:1},{op:'click',ref:'r1',global:true},
+    {op:'click',x:1},{op:'fill',ref:'r1',clear:false},{op:'menu',path:['File',' ']},{op:'observe',mode:'wat'},
+    {op:'observe',query:'q',extra:true},{op:'drag'}]) {
+    await assert.rejects(run('batch',{pid:41,steps:[{op:'type',text:'never'},s]}),/INVALID_REQUEST/)
+  }
+  for (const steps of [[],{},Array(13).fill({op:'wait',query:'a'})]) await assert.rejects(run('batch',{pid:41,steps}),/INVALID_REQUEST/)
+  assert.deepEqual(calls(),before)
+})
+
+test('批处理快照接力、单次尾随差异和提前停止', async () => {
+  writeConfig({showCursor:false})
+  const requests = () => calls().filter(([name]) => name === 'request').map(([,q])=>q)
+  let start = requests().length
+  const r = await run('batch',{pid:41,steps:[{op:'wait',text:'ready'}, {op:'fill',ref:'r2',value:'ok'}, {op:'key',keycode:36}]})
+  assert.match(r.text,/3\/3 ✓ key/)
+  const sent = requests().slice(start)
+  assert.equal(sent.filter(q => q.op === 'observe').length,1)
+  assert.equal(sent.at(-1).since,'baseline')
+  const fill = sent.find(q=>q.op==='act')
+  assert.match(fill.snapshotId,/^w\d+$/)
+  assert.equal(fill.observe,'none')
+  assert.equal(fill.windowId,53)
+  for (const [s,reason] of [[{op:'wait',query:'timeout'},'WAIT_TIMEOUT'],[{op:'click',ref:'r999'},'STALE_REF'],
+    [{op:'click',ref:'r88'},'DISABLED'],[{op:'click',ref:'r2',windowId:98},'WINDOW_MISMATCH'],
+    [{op:'wait',query:'gated',pid:99},'SESSION_LOCKED'],
+    [{op:'fill',ref:'r2',value:'popup-test'},'UNEXPECTED_WINDOW']]) {
+    start = requests().length
+    const reply = await run('batch',{pid:41,steps:[s,{op:'menu',path:'File > Never'}]})
+    assert.match(reply.text,new RegExp(reason))
+    const qs = requests().slice(start)
+    assert.equal(qs.some(q=>q.op === 'menu'),false)
+    assert.equal(qs.filter(q=>q.op === 'observe').length,1)
+  }
+  start = requests().length
+  const disconnected = await run('batch',{pid:41,steps:[{op:'fill',ref:'r2',value:'disconnect-test'},{op:'menu',path:'File > Never'}]})
+  assert.match(disconnected.text,/ENGINE_DISCONNECTED/)
+  assert.equal(requests().slice(start).filter(q=>q.op==='act').length,1)
+  assert.equal(requests().slice(start).some(q=>q.op==='menu'),false)
+})
+
+test('活动及排队中的等待均可取消，批处理不会投递后续动作', async () => {
+  for (const name of ['wait','batch']) {
+    const before = calls().length
+    const c = new AbortController()
+    const args = name === 'wait' ? {pid:41,query:'hold',timeoutMs:60000} :
+      {pid:41,steps:[{op:'wait',query:'hold',timeoutMs:60000},{op:'type',text:'never'}]}
+    const pending = tool(name).execute(args,{signal:c.signal})
+    try {
+      const end = Date.now()+3000
+      while (!calls().slice(before).some(([cmd,q])=>cmd==='request' && q.op==='wait') && Date.now()<end) await new Promise(r=>setTimeout(r,10))
+      assert.ok(calls().slice(before).some(([cmd,q])=>cmd==='request' && q.op==='wait'))
+      const queued = new AbortController()
+      const second = tool('wait').execute({pid:41,query:'never'},{signal:queued.signal})
+      await new Promise(r=>setTimeout(r,20))
+      queued.abort()
+      await assert.rejects(second,{name:'AbortError'})
+      c.abort()
+      if (name === 'wait') await assert.rejects(pending,/ENGINE_ABORTED/)
+      else assert.match((await pending).text,/ENGINE_ABORTED/)
+      assert.equal(calls().slice(before).some(([cmd])=>cmd==='type'),false)
+    } finally { c.abort() }
+  }
+})
+
+test('批内各步继承目标并支持单步覆盖，none 不做尾随扫描', async () => {
+  const before = calls().length
+  const r = await run('batch',{pid:41,windowId:53,observe:'none',steps:[
+    {op:'observe'},{op:'fill',ref:'r2',clear:true},{op:'click',text:'查询'},{op:'type',text:'ok'},
+    {op:'scroll',x:15,y:22,dy:3},{op:'menu',path:['File','Open']},{op:'wait',pid:42,windowId:54,windowTitle:'opened'},
+  ]})
+  assert.match(r.text,/7\/7 ✓ wait/)
+  const requests = calls().slice(before).filter(([name])=>name==='request').map(([,q])=>q)
+  assert.equal(requests.filter(q=>q.op==='observe').length,1)
+  assert.deepEqual(requests.filter(q=>q.op==='act').map(q=>[q.pid,q.windowId,q.observe]),[[41,53,'none'],[41,53,'none']])
+  assert.deepEqual(requests.filter(q=>q.op==='wait').map(q=>[q.pid,q.windowId]),[[42,54]])
+  assert.equal(requests.find(q=>q.op==='menu').observe,'none')
+  assert.deepEqual(last('type'),['type','41','ok','--window','53'])
+})
+
+test('llms.txt 工具列表与注册入口完全一致', () => {
+  const docs = fs.readFileSync(new URL('../llms.txt', import.meta.url),'utf8')
+  assert.deepEqual([...new Set(docs.match(/\bdesktop_[a-z_]+\b/g))].sort(), [...tools.keys()].sort())
+})
+
+test('U+0000 在单工具及整批任意嵌套参数内均于引擎调用前拒绝', async () => {
+  const before = calls()
+  for (const step of [{op:'type',text:'start\0end'}, {op:'fill',ref:'r1',value:'\0'},
+    {op:'key',keycode:0,flags:['cmd\0']}, {op:'menu',path:['File','Open\0']},
+    {op:'wait',ref:'r2',state:{value:'bad\0value'}}, {op:'observe',query:'\0'}]) {
+    const {op,...args} = step
+    await assert.rejects(run(op,{pid:41,...args}),/INVALID_REQUEST/)
+    await assert.rejects(run('batch',{pid:41,steps:[{op:'type',text:'never'},step]}),/INVALID_REQUEST/)
+  }
+  await assert.rejects(run('launch',{target:'\0'}),/INVALID_REQUEST/)
+  assert.deepEqual(calls(),before)
+})
+
+test('批次仅放行一个预期窗口，忽略后台普通窗，阻止额外窗口及同窗模态', async () => {
+  const root = {pid:41,windowId:10,focused:true}
+  const expected = {pid:41,windowId:11,modal:false}
+  const foreign = {pid:42,windowId:12,title:'PRIVATE_OTHER_WINDOW'}
+  const cases = [
+    {extra:{...foreign}, pass:true},
+    {extra:{...foreign,focused:true}}, {extra:{...foreign,modal:true}}, {extra:{...foreign,layer:3}},
+    {expected:{...expected,layer:0,modal:true}},
+    {expected:{pid:41,windowId:11}},
+    {extra:{...expected,windowId:13}},
+    {extra:{...foreign,layer:1}, late:true},
+    {extra:{...expected,windowId:13}, late:true},
+    {sheet:true}, {sheet:true, late:true}, {duringWait:true, extra:{...foreign,layer:8}},
+    {badMatch:true}, {delayed:true,pass:true}, {pass:true},
+  ]
+  for (const c of cases) {
+    let menuDone = false, guards = 0, waited = false
+    const writes = []
+    const request = async q => {
+      if (q.op === 'batchStart') return {windowId:10}
+      assert.equal(q.op,'batchGuard')
+      if (menuDone) guards++
+      const extraVisible = menuDone && (!c.late || guards >= 2) && (!c.duringWait || waited)
+      const windows = [root]
+      if (menuDone && (!c.delayed || waited)) windows.push(c.expected ?? expected)
+      if (extraVisible && c.extra) windows.push(c.extra)
+      return {windows,modals:extraVisible && c.sheet ? [{...root,modalId:'new-sheet'}] : []}
+    }
+    const execute = async step => {
+      if (step.op === 'menu') menuDone = true
+      if (step.op === 'wait') {
+        assert.deepEqual(step.baselineWindowIds,[10])
+        waited = true
+        return {windowId:c.badMatch ? 14 : 11,text:'matched'}
+      }
+      writes.push(step.op)
+      return {}
+    }
+    const result = await runBatch({pid:41,windowId:10,observe:'none',steps:[
+      {op:'menu',path:'File > Open'}, {op:'wait',newWindow:true}, {op:'type',text:'followup'},
+    ]}, request, execute)
+    assert.deepEqual(writes,c.pass ? ['menu','type'] : ['menu'],JSON.stringify(c))
+    if (!c.pass) assert.match(result.text,/UNEXPECTED_WINDOW：pid=\d+ windowId=\d+/)
+    assert.doesNotMatch(result.text,/PRIVATE_OTHER_WINDOW/)
+  }
+})
+
+test('局部回读只更新它包含的 ref，跨窗口及未绑定 ref 由引擎验证', async () => {
+  const sent = []
+  const view = {windows:[{pid:41,windowId:10},{pid:41,windowId:11}],modals:[]}
+  const request = async q => q.op === 'batchGuard' ? view : {windowId:10}
+  const execute = async step => {
+    sent.push(step)
+    if (step.op === 'observe') return {windowId:10,snapshotId:'full',refs:['r1','r2']}
+    if (step.op === 'click') return {windowId:10,snapshotId:'local',refs:['r1']}
+    return {}
+  }
+  await runBatch({pid:41,windowId:10,observe:'none',steps:[
+    {op:'observe'}, {op:'click',ref:'r1'}, {op:'fill',ref:'r2',value:'b'}, {op:'fill',ref:'r1',value:'a'},
+    {op:'fill',ref:'r2',windowId:11,value:'elsewhere'}, {op:'fill',ref:'r2',snapshotId:'explicit',value:'c'},
+  ]},request,execute)
+  assert.deepEqual(sent.map(s=>s.snapshotId),[undefined,'full','full','local',undefined,'explicit'])
+})
+
+test('首步等待捕获批次初始化期间已经出现的目标窗口', async () => {
+  const existing = {pid:41,windowId:10}, opened = {pid:41,windowId:11,modal:false}
+  let guards = 0, waits = 0
+  const send = async q => q.op === 'batchStart' ? existing :
+    {windows:++guards === 1 ? [existing] : [existing,opened],modals:[]}
+  const result = await runBatch({pid:41,observe:'none',steps:[{op:'wait',newWindow:true}]},send, async s => {
+    waits++
+    assert.deepEqual(s.baselineWindowIds,[10])
+    return {...opened,text:'matched'}
+  })
+  assert.equal(waits,1,result.text)
+  assert.match(result.text,/✓ wait/)
+})
+
+test('连续两次 wait(newWindow) 不得重复认领同一扇新窗', async () => {
+  const existing = {pid:41,windowId:10}, opened = {pid:41,windowId:11,modal:false}
+  for (const [steps, flicker] of [
+    [[{op:'menu',path:'File > New'}, {op:'wait',newWindow:true}, {op:'wait',newWindow:true}], false],
+    [[{op:'wait',newWindow:true}, {op:'wait',newWindow:true}], false],
+    [[{op:'wait',newWindow:true}, {op:'wait',newWindow:true}], true],
+  ]) {
+    let isOpen = false, guards = 0
+    const baselines = [], claimedLists = []
+    const send = async q => {
+      if (q.op === 'batchStart') return existing
+      guards++
+      const visible = flicker ? (guards === 2 || guards >= 4) : isOpen
+      return {windows:visible ? [existing,opened] : [existing],modals:[]}
+    }
+    const result = await runBatch({pid:41,windowId:10,observe:'none',steps}, send, async s => {
+      if (s.op === 'menu') { isOpen = true; return {} }
+      baselines.push(s.baselineWindowIds)
+      claimedLists.push(s.batchWatch?.claimedWindows)
+      if (!isOpen) isOpen = true
+      if (s.baselineWindowIds.includes(11)) throw new Error('WAIT_TIMEOUT')
+      return {...opened,text:'matched'}
+    })
+    assert.deepEqual(baselines, [[10], [10, 11]], JSON.stringify({steps, flicker}))
+    assert.deepEqual(claimedLists, [[], [{pid:41,windowId:11}]], JSON.stringify({steps, flicker}))
+    assert.match(result.text, /WAIT_TIMEOUT/)
+  }
 })

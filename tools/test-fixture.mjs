@@ -34,11 +34,11 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
   setTimeout(() => { stream.write(bytes.subarray(2)); process.exitCode = args[1] === 'split-error' ? 1 : 0 }, 25)
 } else switch (args[0]) {
   case 'version': console.log(process.env.DSH_TEST_PROTOCOL || '2'); break
-  case 'features': console.log(process.env.DSH_TEST_OLD ? 'window-shot' : 'window-shot\\nserve-v3'); break
+  case 'features': console.log(process.env.DSH_TEST_OLD ? 'window-shot' : 'window-shot\\nserve-v3\\nwait-v1\\nbatch-v1'); break
   case 'status': console.log(JSON.stringify({engineProtocol:'2', accessibility:false, screenRecording:true, sessionState:'unlocked'})); break
   case 'serve': {
     const snapshots = new Map()
-    let counter = 0
+    let counter = 0, popup = false
     const record = (...args) => fs.appendFileSync(process.env.DSH_TEST_ARGS, JSON.stringify(args) + '\\n')
     require('node:readline').createInterface({input:process.stdin}).on('line', line => {
       const q = JSON.parse(line)
@@ -46,8 +46,17 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
       const ok = fields => console.log(JSON.stringify({ id:q.id, ok:true, ...fields }))
       const fail = code => console.log(JSON.stringify({ id:q.id, ok:false, code, error:code }))
       if (q.query === 'null-reply') return console.log('null')
-      if (q.op === 'status') return ok({ engineProtocol:'2', caps:['window-shot','serve-v3'], sessionState:'unlocked', accessibility:true, screenRecording:false })
+      if (q.op === 'status') return ok({ engineProtocol:'2', caps:['window-shot','serve-v3','wait-v1','batch-v1'], sessionState:'unlocked', accessibility:true, screenRecording:false })
       if (q.pid === 99) return fail('SESSION_LOCKED')
+      if (q.op === 'batchGuard' || q.op === 'winlist') return ok({modals:[],windows:[{pid:41,windowId:53,width:100,height:100},...(popup ? [{pid:41,windowId:64,title:'Dialog'}] : [])]})
+      if (q.op === 'batchStart') return ok({windowId:q.windowId || 53,snapshotId:'baseline'})
+      if (q.op === 'wait') {
+        if (q.query === 'hold') return
+        if (q.query === 'timeout') return fail('WAIT_TIMEOUT')
+        const snapshotId = 'w' + ++counter, windowId = q.windowId || 53
+        snapshots.set(q.session,{snapshotId,windowId})
+        return ok({matched:true,via:'immediate',elapsedMs:0,windowId,snapshotId,refs:['r1','r2'],text:'matched snapshotId='+snapshotId})
+      }
       if (q.op === 'observe') {
         const snapshotId = 's' + ++counter, windowId = q.windowId || 53
         snapshots.set(q.session, {snapshotId,windowId})
@@ -57,9 +66,12 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
         return ok({ snapshotId, windowId, refs:['r1','r2'], text:'snapshotId=' + snapshotId + (sparse ? ' source=ocr\\n[o1] «Canvas» @14,21' : ' source=ax\\n[r1] AXButton «OK» @14,21\\n[r2] AXTextField value=••••') })
       }
       if (q.op === 'act') {
+        if (q.ref === 'r88') return fail('DISABLED')
+        if (q.windowId === 98) return fail('WINDOW_MISMATCH')
         const s = snapshots.get(q.session)
         if ((q.ref || q.index) && (!s || (q.snapshotId && q.snapshotId !== s.snapshotId) || (q.windowId && q.windowId !== s.windowId) || q.ref === 'r999')) return fail('STALE_REF')
         record('input', q.action || 'press', q.ref || q.index || [q.x,q.y])
+        if (q.value === 'popup-test') popup = true
         if (q.value === 'disconnect-test') process.exit(3)
         return ok({ text:'[+] Added\\n[~] value=••••\\n[-] Removed\\n窗口没变化' })
       }

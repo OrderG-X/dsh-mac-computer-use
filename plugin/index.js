@@ -5,6 +5,7 @@ import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { batchParams, rejectNul, runBatch, validate, waitParams } from './workflows.js'
 import { engineClient } from './engine-client.js'
 import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, FIFO, fifoOpen, overlayRunning, recordOverlayPid, clearOverlayPid, readConfig } from './setup.js'
 import { PANEL_ROUTE, panelHandler } from './panel.js'
@@ -199,7 +200,10 @@ function defineTool(options) {
     parameters: specToJsonSchema(options.parameters),
     output: { schema: options.output.schema, render: options.output.render },
     ...(options.presentCall ? { presentCall: options.presentCall } : {}),
-    execute: options.execute,
+    async execute(args, context) {
+      rejectNul(args)
+      return options.execute(args, context)
+    },
   }
 }
 
@@ -689,6 +693,76 @@ export function apply(ctx, config) {
       },
     }),
   ]
+
+  async function requireFeature(name, signal) {
+    signal?.throwIfAborted()
+    if (!(await engineFeatures(signal)).has(name)) throw new Error('ENGINE_OUTDATED：请更新引擎以启用 ' + name)
+  }
+
+  const waitTool = defineTool({
+    name:'desktop_wait', description:'等待窗口内 AX 文字、窗口标题、新窗口或引用状态。选一项条件。gone 可等待文字、标题或状态消失。',
+    parameters:waitParams, output:{
+      ...textOutput, schema:{...textOutput.schema, properties:{...textOutput.schema.properties,
+        matched:{type:'boolean'}, elapsedMs:{type:'integer'}, via:{enum:['immediate','axObserver','poll']},
+        windowId:{type:'integer'}, title:{type:'string'}, snapshotId:{type:'string'}}, required:['matched','elapsedMs','via','text']},
+    }, presentCall:() => ({card:'generic',title:'Desktop wait',kind:'other'}),
+    async execute(args, exec) {
+      validate(args, waitTool.parameters, 'wait')
+      await requireFeature('wait-v1', exec?.signal)
+      const {ok, id, refs, ...result} = await client.request({...args, op:'wait'}, exec)
+      return result
+    },
+  })
+  tools.push(waitTool)
+  const batchTool = defineTool({
+    name:'desktop_batch', description:'依次执行 1–12 个桌面步骤。全部参数先校验，遇错误或意外新窗即停止。默认返回一次批前到批后的差异。',
+    parameters:batchParams(tools), presentCall:() => ({card:'generic',title:'Desktop batch',kind:'other'}),
+    output:{
+      schema:{...textOutput.schema,properties:{...textOutput.schema.properties, attachments:{type:'array',items:imageOutput.schema.properties.attachment}}},
+      render:(_args,r) => [{type:'text',text:r.text}, ...(r.attachments ?? []).map(attachment => ({type:'image',attachment}))],
+    },
+    async execute(args, exec) {
+      validate(args, batchTool.parameters, 'batch')
+      const signal = exec?.signal
+      await requireFeature('batch-v1', signal)
+      return client.exclusive(exec, (request, live, connectionSignal) => {
+        const actionSignal = signal ? AbortSignal.any([signal, connectionSignal]) : connectionSignal
+        return runBatch(args, request, async (s, send) => {
+          live()
+          const {op, pid, windowId} = s
+          if (op === 'wait') return send(s)
+          if (op === 'observe') {
+            const q = {...s,since:s.diff === true ? 'latest' : s.diff || undefined}
+            if (s.mode !== 'marks') return send(q)
+            const dir = privateDir(), out = path.join(dir, 'marks.png')
+            try {
+              const r = await send({...q,out})
+              return {...r,...await attachment(out,r.text)}
+            } finally { removeDir(dir) }
+          }
+          const observe = s.observe ?? 'none'
+          if (op === 'menu') return send({...s,observe})
+          if (op === 'click' || op === 'fill') {
+            if (op === 'click' && s.text) {
+              const hits = await findText(s.text, pid, windowId, 2, actionSignal)
+              if (hits.length !== 1) throw new Error('文字位置不唯一')
+              s = {...s,x:hits[0].x,y:hits[0].y}
+            }
+            live()
+            if (cursorOn()) ensureCursor().catch(() => {})
+            return send({...s,op:'act',observe,noCursor:!cursorOn(),
+              ...(op === 'fill' ? {action:'setValue',value:s.value ?? ''} : {})})
+          }
+          const argv = op === 'type' ? ['type',String(pid),s.text] :
+            op === 'key' ? ['key',String(pid),String(s.keycode),...(s.flags ?? [])] :
+            ['scroll-lines',String(pid),String(s.x),String(s.y),String(s.dy),String(s.dx ?? 0),...(!cursorOn() ? ['--no-cursor'] : [])]
+          if (!windowId) throw new Error('WINDOW_MISMATCH：目标没有可见窗口')
+          return {text:await routed(s, argv, actionSignal)}
+        }, actionSignal)
+      })
+    },
+  })
+  tools.push(batchTool)
 
   // 不是 macOS 就不给模型这些工具（用不了）；设置页照样挂，卡片会写「只支持 macOS」
   if (process.platform !== 'darwin') {
