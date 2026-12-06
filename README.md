@@ -19,13 +19,14 @@
 
 网页内容交给 dsh-chrome-bridge 的 `browser_*` 工具。访达、原生表单和系统对话框使用本插件。[dsh-chrome-bridge](https://github.com/OrderG-X/dsh-chrome-bridge)
 
-## 14 个工具
+## 16 个工具
 
 | 用途 | 工具 |
 | --- | --- |
 | 状态、应用与窗口 | `desktop_status`、`desktop_apps`、`desktop_launch`、`desktop_windows` |
 | 纯文字观察 | `desktop_observe`，支持窗口、焦点、菜单、查询和快照差异 |
 | 控件与菜单 | `desktop_click`、`desktop_fill`、`desktop_menu` |
+| 条件等待与批处理 | `desktop_wait`、`desktop_batch`（2.1.0 起） |
 | 键盘与手势 | `desktop_type`、`desktop_key`、`desktop_scroll`、`desktop_drag` |
 | 画面与文字定位 | `desktop_find_text`、`desktop_screenshot` |
 
@@ -35,6 +36,47 @@
 - `desktop_fill` 使用 `value` 替换文本，传 `clear: true` 可清空。无法确认目标焦点或填入值时会返回错误。无障碍密码字段和疑似敏感字段显示为 `••••`。
 - 显式窗口截图只取该窗口。窗口关闭、最小化或无法单独捕获时，请重新列窗口。`desktop_screenshot` 可通过 `output` 保存 PNG。大图或连续截图超过附件额度时返回本地文件路径。临时 PNG 最多保留 12 张，闲置 15 分钟后自动清理。需要长期保存时请指定 `output`。
 - 浮层光标可在插件设置页关闭。显式坐标点击的 `global: true` 会使用真实鼠标。
+
+## 等待和批处理
+
+`desktop_wait` 接受 `pid`、可选 `windowId` 和一项条件。用 `text` 或 `query` 查 AX 文字，`windowTitle` 查标题，`newWindow: true` 等待新窗口，或使用 `ref`、可选 `snapshotId` 和 `state`。状态可指定 `checked`、`enabled`、`focused`、`expanded`、`selected`、`value`。`gone: true` 等待文字、标题或状态消失。默认 10 秒，`timeoutMs` 可设为 0–60000。回执给出触发方式、耗时及可用的窗口号和快照号；超时返回 `WAIT_TIMEOUT`。等待过程只读 AX，敏感值比较会被拒绝。
+
+`desktop_batch` 使用同一会话依序执行 1–12 步。步骤可用 `click`、`fill`、`type`、`key`、`menu`、`scroll`、`wait` 或 `observe`，默认继承批次目标。以下引用仅示意，调用时使用实际观察返回的值。
+
+```json
+{"pid":123,"windowId":456,"steps":[{"op":"fill","ref":"r2","value":"会议记录"},{"op":"click","ref":"r5"},{"op":"wait","text":"已保存"}]}
+```
+
+提交前检查全部参数。每个动作默认省略中间观察，批末默认返回一次 `diff`；`observe: "full"` 返回完整观察，`"none"` 省略尾随观察。已完成的步骤保留。出错、取消、断线或意外出现窗口时会报告停在哪一步；菜单和显式等待新窗允许产生窗口。断线后重新观察，再决定是否继续。
+
+## 设置页演示接口
+
+2.1.0 的后端接受 `POST /dsh-mac-computer-use/panel`，同源 JSON 请求体为 `{"action":"demo"}`，沿用面板的宿主鉴权。已有计算器进程只观察。新启动的计算器在后台运行，四个按键均能唯一识别后才用 AX 按下 7、+、8、=。窗口保留在原处。整个演示最多 30 秒。
+
+成功返回 HTTP 200，JSON 字段如下。数字均来自本次运行，两个 token 字段为估算；不附带窗口正文、计算历史或图像。
+
+```ts
+type DemoSuccess = { demo: {
+  ok: true
+  mode: "readonly" | "interactive"
+  app: "Calculator"
+  windowId: number
+  windowSize: { width: number, height: number } // 窗口尺寸，单位为点
+  elements: number       // 首次 AX 扫描的条目数
+  textChars: number      // 该次纯文字观察的 Unicode 码点数
+  approxAxTokens: number // ceil(textChars / 4)
+  approxVisionTokens: number
+  elapsedMs: number
+  screenshots: 0
+  steps: { action: string, elapsedMs: number, result: string }[]
+  resultText: string
+} }
+type DemoFailure = { demo: { ok: false, code: string, error: string } }
+```
+
+`approxVisionTokens` 用窗口点数乘显示器缩放倍率，按最长边 2048、最短边 768 的上限等比缩小，再以 512 像素切片估算 `85 + 170 × 切片数`。这里估算的是一次视觉输入，实际截图数恒为零。步骤按实际执行顺序返回，可含 `status`、`apps`、`launch`、`window`、`observe`、`press 7`、`press +`、`press 8`、`press =`、`observe result`。按钮投递与结果回读分别记录。
+
+锁屏、无辅助功能、窗口不可用等业务错误返回 HTTP 200 和 `DemoFailure`。重复触发返回 HTTP 409 和 `code: "DEMO_BUSY"`。鉴权失败保留原路由的 HTTP 401/403 和 `{error: string}`。
 
 ## 命令行和验证
 

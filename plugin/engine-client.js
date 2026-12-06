@@ -11,6 +11,7 @@ export function engineClient(resolveEngine) {
   function stop(w, error) {
     if (w.closed) return
     w.closed = true
+    w.life.abort(error)
     if (worker === w) worker = undefined
     for (const { reject, timer } of w.pending.values()) {
       clearTimeout(timer)
@@ -27,7 +28,7 @@ export function engineClient(resolveEngine) {
 
   function start(bin, key) {
     const child = spawn(bin, ['serve'], { stdio: ['pipe', 'pipe', 'ignore'] })
-    const w = { key, child, pending: new Map(), tail: Promise.resolve(), closed: false }
+    const w = { key, child, life: new AbortController(), pending: new Map(), tail: Promise.resolve(), closed: false }
     worker = w
     const disconnect = () => stop(w, new Error('ENGINE_DISCONNECTED：连接已断开，请重新观察；已投递动作的结果未知'))
     child.once('error', disconnect)
@@ -52,32 +53,52 @@ export function engineClient(resolveEngine) {
     return w
   }
 
-  return {
-    async request(payload, exec) {
-      const { bin, key } = await resolveEngine()
-      if (disposed || exec?.signal?.aborted) throw new Error('引擎调用已取消')
-      if (worker && worker.key !== key) stop(worker, new Error('ENGINE_CHANGED：请重新观察'))
-      const w = worker || start(bin, key)
-      const session = String(exec?.agent?.id ?? exec?.sessionId ?? fallbackSession)
+  // A batch reserves the same worker and session until its trailing read completes.
+  async function exclusive(exec, operation) {
+    const signal = exec?.signal
+    signal?.throwIfAborted()
+    const { bin, key } = await resolveEngine(signal)
+    signal?.throwIfAborted()
+    if (disposed) throw new Error('引擎已关闭')
+    if (worker && worker.key !== key) stop(worker, new Error('ENGINE_CHANGED：请重新观察'))
+    const w = worker || start(bin, key)
+    const session = String(exec?.agent?.id ?? exec?.sessionId ?? fallbackSession)
+    const live = () => {
+      signal?.throwIfAborted()
+      if (w.closed) throw new Error('ENGINE_DISCONNECTED：请重新观察')
+    }
+    const request = payload => {
+      live()
       const id = ++serial
-      // Keep queued writes on the host. Closing stdin must never drain a batch of
-      // not-yet-started actions after cancellation, shutdown or a broken pipe.
-      const request = w.tail.then(() => {
-        if (w.closed) throw new Error('ENGINE_DISCONNECTED：请重新观察')
-        exec?.signal?.throwIfAborted()
-        const abort = () => stop(w, new Error('ENGINE_ABORTED：已取消，已投递动作的结果未知'))
-        exec?.signal?.addEventListener('abort', abort, { once: true })
-        return new Promise((resolve, reject) => {
-          const timer = setTimeout(() => stop(w, new Error('ENGINE_TIMEOUT：请重新观察，动作结果未知')), 30000)
-          w.pending.set(id, { resolve, reject, timer })
-          w.child.stdin.write(JSON.stringify({ ...payload, session, id }) + '\n', err => {
-            if (err) stop(w, err)
-          })
-        }).finally(() => exec?.signal?.removeEventListener('abort', abort))
+      return new Promise((resolve, reject) => {
+        const timeout = payload.op === 'wait' ? (payload.timeoutMs ?? 10000) + 10000 : 30000
+        const timer = setTimeout(() => stop(w, new Error('ENGINE_TIMEOUT：动作结果未知')), timeout)
+        w.pending.set(id, { resolve, reject, timer })
+        w.child.stdin.write(JSON.stringify({ ...payload, session, id }) + '\n', err => {
+          if (err) stop(w, err)
+        })
       })
-      w.tail = request.catch(() => {})
-      return request
-    },
+    }
+    let active = false, rejectQueued
+    const cancelled = new Promise((_, reject) => { rejectQueued = reject })
+    const abort = () => {
+      if (active) stop(w, new Error('ENGINE_ABORTED：已取消，已投递动作的结果未知'))
+      else rejectQueued(signal.reason)
+    }
+    signal?.addEventListener('abort', abort, { once: true })
+    const task = w.tail.then(async () => {
+      live()
+      active = true
+      try { return await operation(request, live, w.life.signal) } finally { active = false }
+    })
+    w.tail = task.catch(() => {})
+    try { return await Promise.race([task, cancelled]) }
+    finally { signal?.removeEventListener('abort', abort) }
+  }
+
+  return {
+    exclusive,
+    request(payload, exec) { return exclusive(exec, request => request(payload)) },
     close() {
       disposed = true
       if (worker) stop(worker, new Error('引擎已关闭'))

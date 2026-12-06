@@ -10,6 +10,7 @@
 
 import { execFile, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import { runCalculatorDemo } from './demo.js'
 import {
   findBin, overlayState, stopOverlay, permissions, readConfig, writeConfig, INSTALL_CMD, UPDATE_CMD, ENGINE_FEATURES, SETTINGS_PANES,
 } from './setup.js'
@@ -81,7 +82,7 @@ function admissionStatus(req, peer, connection, origin) {
   if (peer !== undefined) return peer?.principal?.kind === 'owner' && originAllowed(req, origin) ? 0 : 403
   try {
     const conn = typeof connection === 'function' ? connection() : connection
-    if (conn == null) return allowed(req, origin) ? 0 : 403
+    if (conn == null) return allowed(req, origin) ? 'loopback' : 403
     if (typeof conn.requestRejection !== 'function') return 403
     const rejected = conn.requestRejection(req)
     if (rejected) return rejected === 401 ? 401 : 403
@@ -110,16 +111,17 @@ function readJson(req, limit = 4096) {
  * @param deps.origin - DSH 网页端自己的 origin（webServer.getOrigin）
  * @param deps.trace - 日志
  */
-export function panelHandler({ origin, connection, trace = () => {} }) {
+let demoRunning = false
+export function panelHandler({ origin, connection, trace = () => {}, runDemo = runCalculatorDemo }) {
   return async (req, res, peer) => {
     const send = (code, body) => {
       res.writeHead(code, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
       res.end(JSON.stringify(body))
     }
-    const denied = admissionStatus(req, peer, connection, origin)
-    if (denied) {
-      trace(`设置页路由拒绝了请求（${denied}）：${req.socket.remoteAddress}`)
-      return send(denied, { error: denied === 401 ? 'unauthorized' : 'forbidden' })
+    const admission = admissionStatus(req, peer, connection, origin)
+    if (admission === 401 || admission === 403) {
+      trace(`设置页路由拒绝了请求（${admission}）：${req.socket.remoteAddress}`)
+      return send(admission, { error: admission === 401 ? 'unauthorized' : 'forbidden' })
     }
     if (req.method === 'GET') return send(200, await panelState())
     if (req.method !== 'POST') return send(405, { error: 'method not allowed' })
@@ -130,6 +132,20 @@ export function panelHandler({ origin, connection, trace = () => {} }) {
     const extra = {}
     try {
       switch (body.action) {
+        case 'demo':
+          if (admission === 'loopback') return send(403, {error:'forbidden'})
+          if (demoRunning) return send(409, {demo:{ok:false,code:'DEMO_BUSY',error:'计算器演示正在运行'}})
+          demoRunning = true
+          try { return send(200, {demo:await runDemo()}) }
+          catch (e) {
+            // CLI errors can contain argv/stderr. Only return known, public-facing reasons.
+            const reasons = {SESSION_LOCKED:'请先解锁 Mac', AX_DENIED:'请开启辅助功能', ENGINE_OUTDATED:'请更新桌面引擎',
+              WINDOW_UNAVAILABLE:'计算器没有可见窗口', AX_UNAVAILABLE:'无法读取计算器控件', STALE_REF:'计算器控件已变化',
+              ENGINE_UNAVAILABLE:'未找到桌面引擎', PROCESS_EXITED:'计算器已退出', DEMO_TIMEOUT:'演示已超时',
+              LAUNCH_FAILED:'无法后台启动计算器', ACTION_FAILED:'计算器未确认按钮操作', DISABLED:'计算器按钮已禁用'}
+            const code = Object.hasOwn(reasons,e?.code) ? e.code : 'DEMO_FAILED'
+            return send(200, {demo:{ok:false,code,error:reasons[code] ?? '计算器演示未完成'}})
+          } finally { demoRunning = false }
         case 'cursor':
           writeConfig({ showCursor: !!body.on })
           if (!body.on) await stopOverlay()

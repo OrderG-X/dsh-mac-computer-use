@@ -178,7 +178,7 @@ func limitArg(_ def: Int) -> Int {
 }
 
 // Diagnostics stay available so the host can explain why desktop work is blocked.
-if cmd != "serve" { CancelSignal.install() }
+CancelSignal.install()
 if !["serve", "status", "version", "features"].contains(cmd) {
     do { try requireUnlockedSession() } catch { fail(String(describing: error)) }
 }
@@ -189,7 +189,7 @@ case "version":
 
 case "features":
     // window-shot：observe / find --pid / shot --pid 按窗口号截窗口本身
-    print("window-shot\nserve-v3")
+    print("window-shot\nserve-v3\nwait-v1\nbatch-v1")
 
 case "serve":
     DesktopService().serve()
@@ -584,7 +584,15 @@ case "apps":
 case "launch":
     guard args.count >= 2 else { fail("用法: dsh-cu launch <bundleId 或 应用名>") }
     let target = args[1]
+    let demo = args.contains("--demo") && target == "com.apple.calculator"
+    if demo, let existing = NSRunningApplication.runningApplications(withBundleIdentifier: target).first {
+        print("readonly pid=\(existing.processIdentifier)")
+        break
+    }
     let cfg = NSWorkspace.OpenConfiguration()
+    // Isolate a concurrent user launch. Never treat a reused process as demo-owned.
+    if demo { cfg.createsNewApplicationInstance = true }
+    let launchStart = Date()
     cfg.activates = false                       // 不抢前台
     let sem = DispatchSemaphore(value: 0)
     var launched: NSRunningApplication?
@@ -594,7 +602,11 @@ case "launch":
     if let url = found {
         NSWorkspace.shared.openApplication(at: url, configuration: cfg) { app, _ in launched = app; sem.signal() }
         _ = sem.wait(timeout: .now() + 10)
-        if let a = launched { print("已后台启动 \(a.localizedName ?? target) pid=\(a.processIdentifier)") }
+        if demo, let a = launched {
+            let own = a.bundleIdentifier == target && a.launchDate.map { $0 >= launchStart } == true
+            print("\(own ? "interactive" : "readonly") pid=\(a.processIdentifier)")
+        }
+        else if let a = launched { print("已后台启动 \(a.localizedName ?? target) pid=\(a.processIdentifier)") }
         else { fail("启动超时") }
     } else {
         // 兜底：交给 LaunchServices 按名字找（-g = 不抢前台）
@@ -664,20 +676,34 @@ func checkKeyboardWindow(_ pid: pid_t) {
 }
 
 struct VisibleWindow {
-    let pid: pid_t, target: WindowTarget, app: String, title: String
+    let pid: pid_t, target: WindowTarget, app: String, title: String, layer: Int
     var json: JSON {
-        ["pid": Int(pid), "windowId": target.id, "app": app, "title": title,
+        ["pid": Int(pid), "windowId": target.id, "app": app, "title": title, "layer": layer,
          "x": target.rect.minX, "y": target.rect.minY, "width": target.rect.width, "height": target.rect.height]
     }
 }
 
-func visibleWindows(titles: Bool = true, pid onlyPID: pid_t? = nil) -> [VisibleWindow] {
+private func isInputMethodOverlay(_ pid: pid_t) -> Bool {
+    guard let app = NSRunningApplication(processIdentifier: pid), app.activationPolicy != .regular,
+          let path = (app.bundleURL ?? app.executableURL)?.resolvingSymlinksInPath().path else { return false }
+    if path.hasPrefix("/System/Library/Input Methods/") || path.hasPrefix("/Library/Input Methods/") ||
+        path.hasPrefix(NSHomeDirectory() + "/Library/Input Methods/") { return true }
+    return app.bundleIdentifier == "com.apple.TextInputUI.xpc.CursorUIViewService" &&
+        path.hasPrefix("/System/Library/PrivateFrameworks/TextInputUIMacHelper.framework/")
+}
+
+func visibleWindows(titles: Bool = true, pid onlyPID: pid_t? = nil, includePanels: Bool = false) -> [VisibleWindow] {
     let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [JSON] ?? []
-    var axTitles = [pid_t: [CGWindowID: String]]()
+    var axTitles = [pid_t: [CGWindowID: String]](), imeOverlay = [pid_t: Bool]()
     return info.compactMap { row in
-        guard row[kCGWindowLayer as String] as? Int == 0, let pid = row[kCGWindowOwnerPID as String] as? pid_t,
-              onlyPID == nil || onlyPID == pid, let target = cgWindow(row) else { return nil }
-        var title = row[kCGWindowName as String] as? String ?? ""
+        guard let layer = row[kCGWindowLayer as String] as? Int,
+              let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+              onlyPID == nil || onlyPID == pid,
+              layer == 0 || (includePanels && layer > 0 && row[kCGWindowAlpha as String] as? Double != 0 &&
+                row[kCGWindowOwnerName as String] as? String != "dsh-cursor-overlay" &&
+                !(imeOverlay[pid] ?? { let v = isInputMethodOverlay(pid); imeOverlay[pid] = v; return v }())),
+              let target = cgWindow(row) else { return nil }
+        var title = titles ? (row[kCGWindowName as String] as? String ?? "") : ""
         if titles && title.isEmpty && AXIsProcessTrusted() {
             if axTitles[pid] == nil {
                 let app = AXUIElementCreateApplication(pid)
@@ -692,7 +718,7 @@ func visibleWindows(titles: Bool = true, pid onlyPID: pid_t? = nil) -> [VisibleW
             title = axTitles[pid]?[target.id] ?? ""
         }
         return VisibleWindow(pid: pid, target: target, app: cleanText(row[kCGWindowOwnerName as String] as? String ?? "?"),
-                             title: sensitive(title) ? "••••" : cleanText(title))
+                             title: sensitive(title) ? "••••" : cleanText(title), layer: layer)
     }
 }
 
@@ -1149,7 +1175,7 @@ func sessionState() -> String {
 func engineStatus() -> JSON {
     ["sessionState": sessionState(), "accessibility": AXIsProcessTrusted(),
      "screenRecording": CGPreflightScreenCaptureAccess(), "engineProtocol": String(ENGINE_PROTOCOL),
-     "caps": ["window-shot", "serve-v3"]]
+     "caps": ["window-shot", "serve-v3", "wait-v1", "batch-v1"]]
 }
 
 func startTime(_ pid: pid_t) -> String? {
@@ -1193,10 +1219,13 @@ enum ChromiumAccessibility {
     }
 }
 
-func matchingWindow(_ app: AXUIElement, _ target: WindowTarget) -> AXUIElement? {
-    ChromiumAccessibility.prepare(app)
+func matchingWindow(_ app: AXUIElement, _ target: WindowTarget, prepare: Bool = true) -> AXUIElement? {
+    if prepare { ChromiumAccessibility.prepare(app) }
     let wins = attr(app, "AXWindows") as? [AXUIElement] ?? []
-    let pairs = wins.map { ($0, axWindowNumber($0)) }
+    let pairs = wins.map { window in
+        AXUIElementSetMessagingTimeout(window, 0.15)
+        return (window, axWindowNumber(window))
+    }
     if let exact = pairs.first(where: { $0.1 == target.id }) { return exact.0 }
     var pid: pid_t = 0
     guard AXUIElementGetPid(app, &pid) == .success else { return nil }
@@ -1216,6 +1245,12 @@ func sensitive(_ string: String) -> Bool {
                  options: [.regularExpression, .caseInsensitive]) != nil
 }
 
+private var textInputRoles: Set<String> { ["AXTextField","AXTextArea","AXComboBox","AXSearchField"] }
+private func digitLabel(_ s: String) -> Bool {
+    s.range(of: #"(第\s*[0-9一二三四五六七八九十]+\s*位|\b(digit|code|pin)[\s_#-]*[0-9]+\b)"#,
+            options: [.regularExpression, .caseInsensitive]) != nil
+}
+
 struct AXIdentity {
     let role: String, subrole: String, name: String
     let secret: Bool
@@ -1229,19 +1264,29 @@ struct AXIdentity {
             if err != .attributeUnsupported && err != .noValue { readFailed = true }
             return nil
         }
-        func readStrOpt(_ target: AXUIElement, _ key: String) -> String? { readOptional(target, key) as? String }
+        func readStrOpt(_ target: AXUIElement, _ key: String) -> String? {
+            guard let raw = readOptional(target,key) else { return nil }
+            if let string = raw as? String { return string }
+            if key == "AXValue", let number = raw as? NSNumber { return number.stringValue }
+            readFailed = true
+            return nil
+        }
         role = knownRole ?? readStrOpt(el, "AXRole") ?? ""
         subrole = readStrOpt(el, "AXSubrole") ?? ""
         let id = readStrOpt(el, "AXIdentifier") ?? ""
         let title = readStrOpt(el, "AXTitle") ?? ""
         let description = readStrOpt(el, "AXDescription") ?? ""
         let titleElement = axElement(readOptional(el, "AXTitleUIElement"))
+        if let label = titleElement { AXUIElementSetMessagingTimeout(label, 0.15) }
         let titled = titleElement.flatMap { readStrOpt($0, "AXTitle") ?? (readStrOpt($0, "AXRole") == "AXStaticText" ? readStrOpt($0, "AXValue") : nil) }
         let labels = [title, titled, description, readStrOpt(el, "AXPlaceholderValue"), readStrOpt(el, "AXHelp")].compactMap { $0 }
         let name = labels.first { !$0.isEmpty } ?? ""
-        let sensitiveLabel = role == "AXStaticText" && sensitive(readStrOpt(el, "AXValue") ?? "")
-        let isTextField = ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(role)
-        secret = inherited || (isTextField && readFailed) || sensitiveLabel || subrole == "AXSecureTextField" || sensitive((labels + [id]).joined(separator: " "))
+        let caption = role == "AXStaticText" ? readStrOpt(el, "AXValue") ?? "" : ""
+        let sensitiveLabel = role == "AXStaticText" && (sensitive(caption) || digitLabel(caption))
+        let isTextField = textInputRoles.contains(role)
+        let metadata = (labels + [id]).joined(separator: " ")
+        secret = inherited || readFailed || sensitiveLabel || subrole == "AXSecureTextField" || sensitive(metadata) || (role == "AXStaticText" && digitLabel(metadata)) ||
+            (isTextField && (digitLabel(metadata) || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
         // Only an opaque fingerprint of the original identity persists for sensitive fields.
         let key = [role, subrole, id, name].joined(separator: "\u{1f}")
         signature = Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
@@ -1311,7 +1356,7 @@ struct WindowScan {
     var entries: [Entry] = [], masks: [CGRect] = []
     var partial: String?
     var sparse: Bool { entries.lazy.filter { $0.countsAsControl }.prefix(3).count < 3 }
-    init(root: AXUIElement?, target: WindowTarget, menu: Bool, finder: Bool, branch: AXBranch? = nil, until: TimeInterval = .infinity) {
+    init(root: AXUIElement?, target: WindowTarget, menu: Bool, finder: Bool, branch: AXBranch? = nil, includeCaptions: Bool = false, until: TimeInterval = .infinity) {
         guard let root = root else { partial = "AX_UNAVAILABLE"; return }
         let deadline = min(until, ProcessInfo.processInfo.systemUptime + 2.5)
         ScanClock.deadline = deadline
@@ -1358,7 +1403,7 @@ struct WindowScan {
                         if let flag = attr(el, key) as? Bool { states.append("\(label)=\(flag)") }
                     }
                     if id.secret { states.append("value=••••") }
-                    else if !caption, let v = attr(el, "AXValue") {
+                    else if !caption || includeCaptions, let v = attr(el, "AXValue") {
                         if let n = v as? NSNumber {
                             if ["AXCheckBox","AXRadioButton","AXSwitch"].contains(id.role) { states.append("checked=\(n.boolValue)") }
                             states.append("value=\(n)")
@@ -1421,145 +1466,163 @@ struct WindowScan {
             if let id = identity, ["AXGroup","AXRow","AXToolbar","AXTabGroup","AXMenuBarItem","AXSplitGroup"].contains(id.role), !id.name.isEmpty {
                 context = String((path.isEmpty ? id.name : path + "/" + id.name).suffix(100))
             }
-            let childSecret = identity?.secret ?? inherited
+            let childSecret = identity?.secret ?? true
             let branch = AXBranch(el, parent: parent, path: path, inheritedSecret: inherited)
             let siblings = raw as? [AXUIElement] ?? []
             if siblings.count < take { partial = partial ?? "AX_UNAVAILABLE" }
-            // Adjacent AXStaticText labels often have no AXTitleUIElement relationship.
-            // Resolve them while the sibling list is already available, before reading any field value.
-            var labelled = Set<Int>()
-            for i in siblings.indices {
-                if ScanClock.expired { break }
-                let child = siblings[i]
-                AXUIElementSetMessagingTimeout(child, 0.15)
-                guard str(child, "AXRole") == "AXStaticText",
-                      ["AXTitle","AXDescription","AXValue"].contains(where: { sensitive(str(child, $0) ?? "") }) else { continue }
-                for n in [i-1, i+1] where siblings.indices.contains(n) {
-                    let field = siblings[n]
-                    AXUIElementSetMessagingTimeout(field, 0.15)
-                    if ["AXTextField","AXTextArea","AXComboBox","AXSearchField"].contains(str(field, "AXRole") ?? "") { labelled.insert(n) }
-                }
-            }
+            let labelled = sensitiveSiblings(siblings, incomplete: siblings.count < count)
             for i in siblings.indices.reversed() { stack.append((siblings[i], context, childSecret || labelled.contains(i), branch)) }
         }
-        entries.removeAll(where: \.captionOnly)
+        if !includeCaptions { entries.removeAll(where: \.captionOnly) }
     }
 }
 
-func hasSensitiveContext(_ root: AXUIElement) -> Bool {
-    enum StrRead { case value(String), missing, failed }
-    func readStr(_ el: AXUIElement, _ key: String) -> StrRead {
-        var out: CFTypeRef?
-        let err = AXUIElementCopyAttributeValue(el, key as CFString, &out)
-        switch err {
-        case .success:
-            if let s = out as? String { return .value(s) }
-            return .missing
-        case .attributeUnsupported, .noValue:
-            return .missing
-        default:
-            return .failed
+private enum SlotProbe { case field(AXUIElement), none, unverified }
+
+private func strictChildren(_ el: AXUIElement) -> (ok: Bool, items: [AXUIElement]) {
+    guard !ScanClock.expired else { return (false, []) }
+    var out: CFTypeRef?
+    let status = ScanClock.checked(AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &out))
+    if status == .success { return (true, (out as? [AXUIElement]) ?? []) }
+    if status == .attributeUnsupported || status == .noValue { return (true, []) }
+    return (false, [])
+}
+
+private func strictRole(_ el: AXUIElement) -> (ok: Bool, role: String) {
+    guard !ScanClock.expired else { return (false, "") }
+    var out: CFTypeRef?
+    let status = ScanClock.checked(AXUIElementCopyAttributeValue(el, "AXRole" as CFString, &out))
+    if status == .success, let role = out as? String { return (true, role) }
+    return (false, "")
+}
+
+private func singleInputSlot(_ root: AXUIElement, role: String) -> SlotProbe {
+    if role == "AXTextField" { return .field(root) }
+    var stack: [(AXUIElement, Int)] = [(root, 0)]
+    var seen = AXSeen(), visits = 0
+    var fields: [AXUIElement] = []
+    while let (node, depth) = stack.popLast() {
+        if ScanClock.expired { return .unverified }
+        guard seen.insert(node) else { continue }
+        visits += 1
+        if visits > 32 { return .unverified }
+        AXUIElementSetMessagingTimeout(node, 0.15)
+        let (ok, items) = strictChildren(node)
+        guard ok else { return .unverified }
+        if items.count > 32 { return .unverified }
+        for child in items {
+            AXUIElementSetMessagingTimeout(child, 0.15)
+            let (rok, childRole) = strictRole(child)
+            guard rok else { return .unverified }
+            if childRole == "AXTextField" {
+                fields.append(child)
+                if fields.count > 1 { return .none }
+            } else if textInputRoles.contains(childRole) {
+                return .none
+            } else if ["AXGroup","AXCell","AXUnknown","AXLayoutArea"].contains(childRole) {
+                if depth >= 5 { return .unverified }
+                stack.append((child, depth + 1))
+            }
         }
     }
-    let textRoles: Set<String> = ["AXTextField","AXTextArea","AXComboBox","AXSearchField"]
-    AXUIElementSetMessagingTimeout(root, 0.25)
-    let rootRoleRead = readStr(root, "AXRole")
-    guard case .value(let rootRole) = rootRoleRead else { return true }
-    if rootRole == "AXWindow" || rootRole == "AXApplication" { return false }
-    let isText = textRoles.contains(rootRole)
-    let isSensitiveLabel: (AXUIElement) -> Bool = { el in
+    return fields.count == 1 ? .field(fields[0]) : .none
+}
+
+// AX often exposes labels and one-character code boxes as independent siblings.
+private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool) -> Set<Int> {
+    var roles = [String](), labels = Set<Int>(), unverified = false
+    for (i, el) in siblings.enumerated() {
+        if ScanClock.expired { return Set(siblings.indices) }
         AXUIElementSetMessagingTimeout(el, 0.15)
-        switch readStr(el, "AXRole") {
-        case .failed: return true
-        case .missing: return false
-        case .value(let r):
-            guard r == "AXStaticText" else { return false }
-            for k in ["AXTitle","AXDescription","AXValue"] {
-                switch readStr(el, k) {
-                case .failed: return true
-                case .value(let s) where sensitive(s): return true
-                default: break
-                }
-            }
-            return false
+        let (ok, role) = strictRole(el)
+        roles.append(ok ? role : "")
+        if !ok || role.isEmpty {
+            unverified = true
+            labels.insert(i)
+        } else if role == "AXStaticText" {
+            if AXIdentity(el, role: role).secret { labels.insert(i) }
         }
     }
-    var cur = root
-    var reachedRoot = false
-    for hop in 0..<64 {
-        var parentRef: CFTypeRef?
-        let pErr = AXUIElementCopyAttributeValue(cur, "AXParent" as CFString, &parentRef)
-        guard pErr == .success, let ref = parentRef, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
-            return isText
-        }
-        let parent = ref as! AXUIElement
-        AXUIElementSetMessagingTimeout(parent, 0.25)
-        if hop == 0 && isText {
-            var count: CFIndex = 0
-            guard AXUIElementGetAttributeValueCount(parent, "AXChildren" as CFString, &count) == .success, count > 0 else {
-                return true
-            }
-            let cap = min(count, 5000)
-            var foundIdx: Int?
-            var prevEl: AXUIElement?
-            var nextEl: AXUIElement?
-            var offset = 0
-            while offset < cap {
-                let batch = min(256, cap - offset)
-                var raw: CFArray?
-                guard AXUIElementCopyAttributeValues(parent, "AXChildren" as CFString, offset, batch, &raw) == .success else {
-                    return true
+    let slots = roles.indices.filter { ["AXTextField","AXGroup","AXCell","AXUnknown"].contains(roles[$0]) }
+    var boxes: [(Int, CGRect?)] = []
+    if slots.count >= 4 {
+        for i in slots {
+            if ScanClock.expired { return Set(siblings.indices) }
+            // Web forms may wrap each digit in an accessible group alongside helper text.
+            switch singleInputSlot(siblings[i], role: roles[i]) {
+            case .none: continue
+            case .unverified:
+                unverified = true
+                boxes.append((i, nil))
+            case .field(let field):
+                var out: CFTypeRef?
+                let status = ScanClock.checked(AXUIElementCopyAttributeValue(field, "AXValue" as CFString, &out))
+                if status != .success && status != .noValue && status != .attributeUnsupported {
+                    unverified = true
+                    boxes.append((i, nil))
+                    continue
                 }
-                let page = raw as? [AXUIElement] ?? []
-                if let local = page.firstIndex(where: { CFEqual($0, root) }) {
-                    foundIdx = offset + local
-                    if local > 0 { prevEl = page[local - 1] }
-                    if local + 1 < page.count {
-                        nextEl = page[local + 1]
-                    } else if offset + local + 1 < count {
-                        var nextRaw: CFArray?
-                        guard AXUIElementCopyAttributeValues(parent, "AXChildren" as CFString, offset + local + 1, 1, &nextRaw) == .success,
-                              let nextItem = (nextRaw as? [AXUIElement])?.first else {
-                            return true
-                        }
-                        nextEl = nextItem
-                    }
-                    break
-                }
-                if page.count < batch { return true }
-                prevEl = page.last
-                offset += page.count
-            }
-            guard foundIdx != nil else { return true }
-            if let p = prevEl, isSensitiveLabel(p) { return true }
-            if let n = nextEl, isSensitiveLabel(n) { return true }
-        }
-        let pRoleRead = readStr(parent, "AXRole")
-        guard case .value(let pRole) = pRoleRead, !pRole.isEmpty else { return isText }
-        var titleElRef: CFTypeRef?
-        let titleElErr = AXUIElementCopyAttributeValue(parent, "AXTitleUIElement" as CFString, &titleElRef)
-        if titleElErr == .success, let te = axElement(titleElRef) {
-            if isSensitiveLabel(te) { return true }
-            switch readStr(te, "AXTitle") {
-            case .failed: if isText { return true }
-            case .value(let s) where sensitive(s): return true
-            default: break
-            }
-        } else if titleElErr != .attributeUnsupported && titleElErr != .noValue && isText {
-            return true
-        }
-        let parentKeys = ["AXSubrole","AXTitle","AXDescription","AXIdentifier","AXHelp","AXPlaceholderValue"] + (pRole == "AXStaticText" ? ["AXValue"] : [])
-        for k in parentKeys {
-            switch readStr(parent, k) {
-            case .failed: if isText { return true }
-            case .value(let s) where s == "AXSecureTextField" || sensitive(s): return true
-            default: break
+                let text = (out as? String) ?? (out as? NSNumber)?.stringValue ?? ""
+                if text.count <= 1 { boxes.append((i, frame(field))) }
             }
         }
-        if pRole == "AXWindow" || pRole == "AXApplication" { reachedRoot = true; break }
+    }
+    return redactedSiblings(roles, labels: labels, boxes: boxes, incomplete: incomplete || unverified)
+}
+
+private func redactedSiblings(_ roles: [String], labels: Set<Int>, boxes: [(Int, CGRect?)], incomplete: Bool) -> Set<Int> {
+    var hidden = Set<Int>()
+    for i in labels {
+        for n in [i-1, i+1] where roles.indices.contains(n) {
+            if textInputRoles.contains(roles[n]) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(roles[n]) { hidden.insert(n) }
+        }
+    }
+    // A truncated or unverified sibling list cannot rule out a label or segmented code.
+    if incomplete {
+        hidden.formUnion(roles.indices.filter { textInputRoles.contains(roles[$0]) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(roles[$0]) })
+    }
+    guard boxes.count >= 4 else { return hidden }
+    if boxes.contains(where: { $0.1 == nil }) {
+        hidden.formUnion(boxes.map { $0.0 })
+        return hidden
+    }
+    // Use geometry as well as AX order: some frameworks enumerate the boxes backwards.
+    let ordered = boxes.compactMap { i, rect in rect.map { (i, $0) } }.sorted { $0.1.minX < $1.1.minX }
+    var rows = [[(Int, CGRect)]]()
+    for box in ordered {
+        if let row = rows.firstIndex(where: { row in
+            guard let last = row.last?.1 else { return false }
+            return abs(box.1.midY-last.midY) <= max(4, min(box.1.height,last.height)/2) &&
+                box.1.minX-last.maxX <= max(24, min(box.1.width,last.width))
+        }) { rows[row].append(box) } else { rows.append([box]) }
+    }
+    for row in rows where row.count >= 4 { hidden.formUnion(row.map { $0.0 }) }
+    return hidden
+}
+
+// Focused/local scans start below the window. Reconstruct the same classification
+// as a full scan, including labels adjacent to any enclosing group.
+func hasSensitiveContext(_ root: AXUIElement) -> Bool {
+    var cur = root, seen = AXSeen()
+    for _ in 0..<64 {
+        AXUIElementSetMessagingTimeout(cur, 0.15)
+        guard seen.insert(cur), let role = str(cur, "AXRole") else { return true }
+        if AXIdentity(cur, role: role).secret { return true }
+        if role == "AXWindow" || role == "AXApplication" { return false }
+        guard let parent = axElement(attr(cur, "AXParent")) else { return true }
+        AXUIElementSetMessagingTimeout(parent, 0.15)
+        if textInputRoles.contains(role) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(role) {
+            var count: CFIndex = 0, raw: CFArray?
+            guard AXUIElementGetAttributeValueCount(parent, "AXChildren" as CFString, &count) == .success,
+                  count > 0, count <= 2500,
+                  AXUIElementCopyAttributeValues(parent, "AXChildren" as CFString, 0, count, &raw) == .success,
+                  let siblings = raw as? [AXUIElement], siblings.count == count,
+                  let idx = siblings.firstIndex(where: { CFEqual($0,cur) }) else { return true }
+            if sensitiveSiblings(siblings, incomplete: false).contains(idx) { return true }
+        }
         cur = parent
     }
-    return isText && !reachedRoot
+    return true
 }
 
 func containsDirectChild(_ parent: AXUIElement, _ el: AXUIElement) -> Bool {
@@ -1700,7 +1763,11 @@ struct Snapshot {
 struct DesktopTarget {
     let pid: pid_t, birth: String, app: AXUIElement, window: WindowTarget, others: [CGWindowID]
     let root: AXUIElement?
-    let title: String
+    var title: String {
+        if let name = root.flatMap({ str($0,"AXTitle") }), !name.isEmpty { return name }
+        let rows = CGWindowListCopyWindowInfo(.optionIncludingWindow, window.id) as? [JSON]
+        return rows?.first?[kCGWindowName as String] as? String ?? ""
+    }
     init(_ request: JSON, stale: Bool = false) throws {
         guard let number = request["pid"] as? Int, let pid = pid_t(exactly: number), pid > 0 else {
             throw ServiceError("INVALID_REQUEST", "pid 要是正整数")
@@ -1722,8 +1789,6 @@ struct DesktopTarget {
         guard let w = selected, !w.rect.isEmpty else { throw invalid }
         self.pid = pid; self.birth = birth; self.app = app; window = w
         root = matchingWindow(app, w)
-        let cgTitle = rows.first { $0.target.id == w.id }?.title ?? ""
-        title = cgTitle.isEmpty ? root.flatMap { str($0, "AXTitle") } ?? "" : cgTitle
         others = wins.map(\.id).filter { $0 != w.id }
     }
 
@@ -1754,14 +1819,166 @@ func windowTitles(_ pid: pid_t) -> [CGWindowID: String] {
     Dictionary(visibleWindows(pid: pid).map { ($0.target.id, $0.title) }, uniquingKeysWith: { first, _ in first })
 }
 
+private func isModal(_ el: AXUIElement) -> Bool {
+    let role = str(el, "AXRole") ?? ""
+    return role == "AXSheet" || role == "AXDialog" || attr(el, "AXModal") as? Bool == true ||
+        ["AXDialog","AXSystemDialog","AXApplicationDialog","AXApplicationAlertDialog"].contains(str(el,"AXSubrole") ?? "")
+}
+
+private func windowModalState(_ el: AXUIElement) -> Bool? {
+    let (rok, role) = strictRole(el)
+    if rok && (role == "AXSheet" || role == "AXDialog") { return true }
+    var modalOut: CFTypeRef?
+    let mStatus = ScanClock.checked(AXUIElementCopyAttributeValue(el, "AXModal" as CFString, &modalOut))
+    let modalBool = mStatus == .success ? jsonBool(modalOut) : nil
+    if modalBool == true { return true }
+    var subOut: CFTypeRef?
+    let sStatus = ScanClock.checked(AXUIElementCopyAttributeValue(el, "AXSubrole" as CFString, &subOut))
+    if sStatus == .success, let sr = subOut as? String,
+       ["AXDialog","AXSystemDialog","AXApplicationDialog","AXApplicationAlertDialog"].contains(sr) {
+        return true
+    }
+    guard rok, modalBool == false,
+          sStatus == .success || sStatus == .attributeUnsupported || sStatus == .noValue else { return nil }
+    return false
+}
+
+// Native sheets, the focused control's ancestors, and embedded accessibility dialogs.
+// Read structure only. A failed or truncated target check cannot authorize a batch write.
+private func embeddedModals(_ app: AXUIElement, _ root: AXUIElement) throws -> [AXUIElement] {
+    let unavailable = ServiceError("AX_UNAVAILABLE", "无法核验目标窗口的模态状态")
+    ScanClock.deadline = ProcessInfo.processInfo.systemUptime + 0.6
+    ScanClock.interrupted = false
+    defer { ScanClock.deadline = nil }
+    var result = attr(root, "AXSheets") as? [AXUIElement] ?? []
+    var seen = AXSeen(), focus = axElement(attr(app, "AXFocusedUIElement"))
+    var path: [AXUIElement] = []
+    while let el = focus, seen.insert(el), path.count < 64, !ScanClock.expired {
+        if CFEqual(el,root) { result += path.filter(isModal); break }
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        path.append(el)
+        focus = axElement(attr(el,"AXParent"))
+    }
+    seen = AXSeen()
+    var stack = [root], visits = 0
+    while let el = stack.popLast() {
+        guard !ScanClock.expired, visits < 2500 else { throw unavailable }
+        guard seen.insert(el) else { continue }
+        visits += 1
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        if isModal(el) { result.append(el); if !CFEqual(el,root) { continue } }
+        stack += children(el)
+    }
+    guard !ScanClock.interrupted && !ScanClock.expired else { throw unavailable }
+    var unique = AXSeen()
+    return result.filter { unique.insert($0) }
+}
+
+private func windowID(_ value: Any?) -> CGWindowID? {
+    (value as? CGWindowID) ?? jsonInt(value).flatMap(CGWindowID.init(exactly:))
+}
+
+private func pidValue(_ value: Any?) -> pid_t? {
+    (value as? pid_t) ?? jsonInt(value).flatMap(pid_t.init(exactly:))
+}
+
 final class DesktopService {
     private var snapshots: [Snapshot] = []
     // Distinct epochs keep an unqualified reference from binding to a new element after a restart.
     private var serial = Int.random(in: 1...9_000_000) * 1000, ocrSerial = Int.random(in: 1...9_000_000) * 1000
 
+    // IDs stay stable across consecutive guard reads even when two AX objects share one CGWindowID.
+    private var modalHandles: [(AXUIElement, String)] = []
+
+    private func batchGuard(_ q: JSON) throws -> JSON {
+        let rows = visibleWindows(titles: false, includePanels: true)
+        let targets = q["targets"] as? [JSON] ?? []
+        let old = q["knownWindows"] as? [JSON]
+        let known = Set(old?.compactMap { windowID($0["windowId"]) } ?? [])
+        let allowedCheck = windowID(q["allowedWindowId"])
+        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let frontID = rows.first { $0.pid == front && $0.layer == 0 }?.target.id
+        var handles: [(AXUIElement, String)] = [], modals: [JSON] = [], windows: [JSON] = []
+        var selected = Set<CGWindowID>()
+        for t in targets {
+            let w = rows.first { $0.layer == 0 && $0.pid == pidValue(t["pid"]) &&
+                (t["windowId"] == nil || $0.target.id == windowID(t["windowId"])) }
+            if let w = w { selected.insert(w.target.id) }
+        }
+        for w in rows {
+            var record: JSON = ["pid":Int(w.pid), "windowId":w.target.id, "layer":w.layer, "focused":w.target.id == frontID]
+            let target = selected.contains(w.target.id)
+            if w.layer == 0 && (target || w.target.id == allowedCheck || (old != nil && !known.contains(w.target.id))) {
+                let app = AXUIElementCreateApplication(w.pid)
+                AXUIElementSetMessagingTimeout(app, 0.15)
+                if let root = matchingWindow(app, w.target, prepare: false) {
+                    AXUIElementSetMessagingTimeout(root, 0.15)
+                    if let modal = windowModalState(root) { record["modal"] = modal }
+                    if target {
+                        for el in try embeddedModals(app, root) {
+                            let id = modalHandles.first { CFEqual($0.0, el) }?.1 ?? UUID().uuidString
+                            handles.append((el,id))
+                            modals.append(["pid":Int(w.pid), "windowId":w.target.id, "modalId":id, "isWindow":CFEqual(el,root)])
+                        }
+                    }
+                } else if target {
+                    throw ServiceError("AX_UNAVAILABLE", "无法核验目标窗口的模态状态")
+                }
+            }
+            windows.append(record)
+        }
+        modalHandles = handles
+        return ["windows":windows, "modals":modals]
+    }
+
+    // A long batch wait must also notice a popup while its condition is still pending.
+    // Only this private batch request carries a title-free guard baseline.
+    @discardableResult
+    fileprivate func checkWaitingWindows(_ watch: JSON, pid: pid_t, rootPid: pid_t, allowNew: Bool) throws -> CGWindowID? {
+        let old = watch["windows"] as? [JSON] ?? []
+        let known = Set(old.compactMap { windowID($0["windowId"]) })
+        let oldModals = Set((watch["modals"] as? [JSON] ?? []).compactMap { $0["modalId"] as? String })
+        let claimed = Set(((watch["claimedWindows"] as? [JSON]) ?? []).compactMap { entry -> String? in
+            guard let p = pidValue(entry["pid"]), let id = windowID(entry["windowId"]) else { return nil }
+            return "\(p)/\(id)"
+        })
+        var allowedID = windowID(watch["allowedWindowId"])
+        var guardReq: JSON = ["targets":watch["targets"] ?? [], "knownWindows":old]
+        if let id = allowedID { guardReq["allowedWindowId"] = Int(id) }
+        let now = try batchGuard(guardReq)
+        func unexpected(_ w: JSON) -> ServiceError {
+            ServiceError("UNEXPECTED_WINDOW","pid=\(w["pid"] ?? 0) windowId=\(w["windowId"] ?? 0)")
+        }
+        for m in now["modals"] as? [JSON] ?? [] where !oldModals.contains(m["modalId"] as? String ?? "") {
+            throw unexpected(m)
+        }
+        var verifiedNewID: CGWindowID?
+        let oldFocus = old.first { $0["focused"] as? Bool == true }.flatMap { windowID($0["windowId"]) }
+        for w in now["windows"] as? [JSON] ?? [] {
+            guard let id = windowID(w["windowId"]), let owner = pidValue(w["pid"]) else { continue }
+            let target = owner == pid || owner == rootPid
+            let focused = w["focused"] as? Bool == true
+            if !target && focused && oldFocus != id { throw unexpected(w) }
+            let panel = w["layer"] as? Int != 0
+            let modal = w["modal"] as? Bool == true
+            let verifiedNonModal = w["modal"] as? Bool == false
+            if known.contains(id) {
+                if allowNew && owner == pid && !panel && verifiedNonModal && allowedID == id { verifiedNewID = id }
+                continue
+            }
+            guard target || panel || focused || modal else { continue }
+            guard verifiedNonModal, !panel else { throw unexpected(w) }
+            if target && claimed.contains("\(owner)/\(id)") && !(owner == pid && allowedID == id) { continue }
+            guard allowNew && owner == pid && (allowedID == nil || id == allowedID) else { throw unexpected(w) }
+            allowedID = id
+            verifiedNewID = id
+        }
+        return verifiedNewID
+    }
+
     func serve() {
         signal(SIGPIPE, SIG_IGN)
-        while let line = readLine() {
+        while CancelSignal.requested == 0, let line = readLine() {
             autoreleasepool {
                 var id: Any = NSNull()
                 let response: JSON
@@ -1782,16 +1999,40 @@ final class DesktopService {
 
     func handle(_ q: JSON) throws -> JSON {
         let op = q["op"] as? String ?? "", session = q["session"] as? String ?? "cli"
-        if op == "status" { return engineStatus() }
-        if op == "winlist" { try requireUnlockedSession(); return ["windows": visibleWindows().map(\.json)] }
-        guard ["observe","act","menu"].contains(op) else { throw ServiceError("UNKNOWN_OP", "未知操作") }
+        if op == "status" || op == "hello" { return engineStatus() }
+        if let birth = q["expectedBirth"] as? String, let pid = q["expectedPid"] as? pid_t {
+            try checkDesktopAccess()
+            guard startTime(pid) == birth else { throw ServiceError("PROCESS_EXITED", "批处理目标进程已退出") }
+        }
+        if op == "winlist" {
+            try requireUnlockedSession()
+            return ["windows": visibleWindows(titles: q["titles"] as? Bool != false, pid: q["pid"] as? pid_t, includePanels: q["includePanels"] as? Bool == true).map(\.json)]
+        }
+        guard ["observe","act","menu","wait","batchStart","batchGuard"].contains(op) else { throw ServiceError("UNKNOWN_OP", "未知操作") }
         try checkDesktopAccess()
+        if op == "batchGuard" { return try batchGuard(q) }
+        if op == "wait" { return try wait(q, session) }
+        if op == "batchStart" {
+            guard let pid = q["pid"] as? pid_t, let birth = startTime(pid) else {
+                throw ServiceError("PROCESS_EXITED", "目标进程已退出")
+            }
+            if q["windowId"] == nil && windowInfosOf(pid).isEmpty { return ["birth": birth] }
+            let target = try DesktopTarget(q)
+            var result: JSON = ["windowId": target.window.id, "birth": birth]
+            if q["observe"] as? String == "diff" {
+                // Keep an internal baseline without changing the latest user-visible index table.
+                let baseline = try observe([:], target, session, explicit: false)
+                result["snapshotId"] = baseline["snapshotId"]
+                result["refs"] = baseline["refs"]
+            }
+            return result
+        }
         if op == "menu" {
             guard let number = q["pid"] as? Int, let pid = pid_t(exactly: number), pid > 0, let birth = startTime(pid) else {
                 throw ServiceError("INVALID_REQUEST", "需要有效的应用 pid")
             }
             let target = q["windowId"] == nil && windowInfosOf(pid).isEmpty ? nil : try DesktopTarget(q)
-            let before = windowTitles(pid)
+            let before = q["observe"] as? String == "none" ? [:] : windowTitles(pid)
             let previous = target.flatMap { baseline(q, $0, session) }
             let app = target?.app ?? AXUIElementCreateApplication(pid)
             AXUIElementSetMessagingTimeout(app, 1.5)
@@ -1825,7 +2066,7 @@ final class DesktopService {
                 guard o.parentPath == e.parentPath, let a = e.rect, let b = o.rect else { return false }
                 return sameFrame(a,b)
             }
-            if let match = exact ?? (similar.count == 1 ? similar[0] : nil) { e.ref = match.ref }
+            if let match = exact ?? (e.el == nil && similar.count == 1 ? similar[0] : nil) { e.ref = match.ref }
             else if e.el != nil { serial += 1; e.ref = "r\(serial)" }
             else { ocrSerial += 1; e.ref = "o\(ocrSerial)" }
             used.insert(e.ref)
@@ -1849,10 +2090,10 @@ final class DesktopService {
         let finder = NSRunningApplication(processIdentifier: t.pid)?.bundleIdentifier == "com.apple.finder"
         let scopeRoot = try t.scopeRoot(scope)
         let local = branch.flatMap { b in scopeRoot.map { hasAncestor(b.el, $0) } == true ? b : nil }
-        var scan = WindowScan(root: local?.el ?? scopeRoot, target: t.window, menu: scope == "menu", finder: finder, branch: local)
+        var scan = WindowScan(root: local?.el ?? scopeRoot, target: t.window, menu: scope == "menu", finder: finder, branch: local, includeCaptions: q["captions"] as? Bool == true)
         let masksComplete = scopeRoot != nil && scan.partial == nil
         var hint = "", source = "ax"
-        if mode == "ax", scope == "window", explicit, scan.sparse {
+        if mode == "ax", scope == "window", explicit, q["axOnly"] as? Bool != true, scan.sparse {
             if !masksComplete {
                 hint = "无障碍扫描未完整完成，已跳过自动 OCR 以保护敏感字段。"
             } else if CGPreflightScreenCaptureAccess() {
@@ -1877,7 +2118,9 @@ final class DesktopService {
         var diff: [String] = []
         var suppressed = false
         if let base = base {
-            let compared = base.entries.filter { e in local.map { e.inside($0.el) } ?? true }
+            let compared = base.entries.filter { e in
+                (!e.captionOnly || q["captions"] as? Bool == true) && (local.map { e.inside($0.el) } ?? true)
+            }
             let old = Dictionary(uniqueKeysWithValues: compared.map { ($0.ref, $0.line) })
             let refs = Set(entries.map(\.ref))
             for e in entries where old[e.ref] != e.line {
@@ -1886,6 +2129,10 @@ final class DesktopService {
                 diff.append((old[e.ref] == nil ? "[+] " : "[~] ") + e.line)
             }
             for e in compared where !refs.contains(e.ref) {
+                // A relabelled secret can receive a new ref; its old value must not reappear as a deletion.
+                if !e.secret, let previous = e.el, scan.entries.contains(where: { entry in
+                    entry.secret && entry.el.map { CFEqual($0,previous) } == true
+                }) { continue }
                 if scan.partial != nil { suppressed = true }
                 else { diff.append("[-] " + e.line) }
             }
@@ -1915,8 +2162,9 @@ final class DesktopService {
         let body = base == nil ? entries.enumerated().map { $0.element.line + (indexed ? " index=\($0.offset+1)" : "") }
                                : (diff.isEmpty ? [emptyDiff] : diff)
         var header = "pid=\(t.pid) windowId=\(t.window.id) snapshotId=\(snapshot.id) source=\(source)"
-        if !t.title.isEmpty {
-            header += " title=«\(sensitive(t.title) ? "••••" : cleanText(t.title))»"
+        let title = t.title
+        if !title.isEmpty {
+            header += " title=«\(sensitive(title) ? "••••" : cleanText(title))»"
         }
         if local != nil { header += " scope=local" }
         if !t.others.isEmpty { header += " otherWindowIds=\(t.others)" }
@@ -1925,6 +2173,44 @@ final class DesktopService {
         var result: JSON = ["snapshotId": snapshot.id, "windowId": t.window.id, "otherWindowIds": t.others,
                             "source": source, "partial": scan.partial != nil, "refs": entries.map(\.ref),
                             "text": header + "\n" + body.joined(separator: "\n").prefix(maxChars)]
+        if q["demoMetrics"] as? Bool == true {
+            let scale = NSScreen.screens.first { screen in
+                guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return false }
+                return CGDisplayBounds(id).contains(CGPoint(x: t.window.rect.midX, y: t.window.rect.midY))
+            }?.backingScaleFactor ?? 1
+            result["windowSize"] = ["width": t.window.rect.width, "height": t.window.rect.height]
+            result["pixelScale"] = scale
+            result["elements"] = scan.entries.count
+            result["textChars"] = (result["text"] as? String ?? "").unicodeScalars.count
+            // The panel consumes metrics, never the observation transcript.
+            result.removeValue(forKey: "text")
+            if q["demoButtons"] as? Bool == true {
+                result["buttons"] = entries.filter { !$0.secret && $0.role == "AXButton" && $0.press && !$0.state.contains("enabled=false") }
+                    .map { ["ref": $0.ref, "name": $0.name] }
+            }
+            if q["demoResult"] as? Bool == true {
+                // Bind both readings to one numeric display. History rows and unrelated
+                // captions ending in 15 cannot independently confirm a calculation.
+                let prior = (q["demoDisplayRef"] as? String).flatMap { ref in history.first { $0.ref == ref }?.el }
+                var candidates: [(Entry, String, Bool)] = []
+                for e in entries where scan.partial == nil && !e.secret && ["AXStaticText","AXTextField","AXTextArea"].contains(e.role) {
+                    guard let el = e.el, q["demoDisplayRef"] == nil || prior.map({ CFEqual($0,el) }) == true else { continue }
+                    let meta = [e.name, e.parentPath, str(el,"AXIdentifier") ?? ""].joined(separator:" ")
+                    guard meta.range(of: "history|历史|歷史|기록", options:[.regularExpression,.caseInsensitive]) == nil else { continue }
+                    let raw = e.state.first { $0.hasPrefix("value=") }.map { String($0.dropFirst(6)) } ?? e.name
+                    let value = raw.trimmingCharacters(in:.whitespacesAndNewlines)
+                    guard value.range(of: #"^([−+-]?[\d][\d.,\s]*|7\s*\+\s*8\s*=\s*15)$"#, options:.regularExpression) != nil else { continue }
+                    let display = meta.range(of:"display|result|显示|顯示|结果|結果|결과", options:[.regularExpression,.caseInsensitive]) != nil
+                    candidates.append((e,value,display))
+                }
+                let named = candidates.filter { $0.2 }
+                let choices = named.isEmpty ? candidates : named
+                if choices.count == 1, let (entry,value,_) = choices.first {
+                    result["displayRef"] = entry.ref
+                    result["showsFifteen"] = value == "15" || value.range(of: #"^7\s*\+\s*8\s*=\s*15$"#, options:.regularExpression) != nil
+                }
+            }
+        }
         if let reason = scan.partial { result["truncatedReason"] = reason }
         if base != nil { result["diff"] = String(body.joined(separator: "\n").prefix(maxChars)) }
         return result
@@ -1953,7 +2239,7 @@ final class DesktopService {
         let stale = ServiceError("STALE_REF", "目标已变化，请重新 desktop_observe")
         guard ["diff", "full", "none"].contains(q["observe"] as? String ?? "diff"),
               !(q["index"] != nil && q["ref"] != nil) else { throw ServiceError("INVALID_REQUEST", "检查 observe 和引用参数") }
-        let before = windowTitles(t.pid)
+        let before = q["observe"] as? String == "none" ? [:] : windowTitles(t.pid)
         let snapshotId = q["snapshotId"] as? String
         var base = snapshot
         var local: AXBranch?
@@ -2024,7 +2310,7 @@ final class DesktopService {
         let result: AXError
         if action == "focus" { result = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) }
         else { result = AXUIElementPerformAction(el, verbs[action]! as CFString) }
-        if result == .actionUnsupported, action == "press", let r = frame(el) {
+        if result == .actionUnsupported, action == "press", q["axOnly"] as? Bool != true, let r = frame(el) {
             guard verifiedMember(el, of: root), AXIdentity(el).signature == signature else { throw ServiceError("STALE_REF","控件已变化") }
             try click(CGPoint(x: r.midX, y: r.midY), t, q); return
         }
@@ -2090,7 +2376,10 @@ final class DesktopService {
                 if mode == "diff" { read["since"] = s.id }
             }
             result = try observe(read, refreshed, session, explicit: false, branch: mode == "diff" ? branch : nil)
-        } catch { result["text"] = "回读不可用：\(error)" }
+        } catch {
+            result["readError"] = (error as? ServiceError)?.code ?? "READ_FAILED"
+            result["text"] = "回读不可用：\(error)"
+        }
         result["windowChanges"] = changes
         result["text"] = "已执行\n" + (result["text"] as? String ?? "") + "\n" + (changes.isEmpty ? "窗口没变化" : changes.joined(separator: "\n"))
         return result
@@ -2134,5 +2423,246 @@ final class DesktopService {
         }
         guard AXUIElementPerformAction(current,"AXPress" as CFString) == .success else { throw ServiceError("ACTION_FAILED","菜单项未执行") }
         opened.removeAll()
+    }
+}
+
+// Owned by one wait on the service thread. AX invokes the callback on this same run loop.
+private final class WaitNotifications {
+    var received = false
+}
+
+private func jsonBool(_ value: Any?) -> Bool? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) == CFBooleanGetTypeID() else { return nil }
+    return n.boolValue
+}
+
+private func jsonInt(_ value: Any?) -> Int? {
+    guard jsonBool(value) == nil else { return nil }
+    return value as? Int
+}
+
+private enum WaitCondition {
+    case text(String), title(String), newWindow, state(String, JSON)
+
+    init(_ q: JSON) throws {
+        let invalid = ServiceError("INVALID_REQUEST", "请选择一项有效的等待条件")
+        let keys = ["query","text","windowTitle","newWindow","ref"].filter { q[$0] != nil }
+        guard keys.count == 1, let key = keys.first,
+              (key == "ref") == (q["state"] != nil), key == "ref" || q["snapshotId"] == nil else { throw invalid }
+        if key == "newWindow" {
+            guard jsonBool(q[key]) == true, jsonBool(q["gone"]) != true else { throw invalid }
+            self = .newWindow
+            return
+        }
+        guard let value = q[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid }
+        switch key {
+        case "ref":
+            guard value.range(of: #"^r[0-9]+$"#, options: .regularExpression) != nil,
+                  let state = q["state"] as? JSON, !state.isEmpty,
+                  state.allSatisfy({ key, v in
+                      key == "value" ? (v is String || v is NSNumber) :
+                          ["checked","enabled","focused","expanded","selected"].contains(key) && jsonBool(v) != nil
+                  }) else { throw invalid }
+            self = .state(value, state)
+        case "windowTitle": self = .title(value)
+        default: self = .text(value)
+        }
+    }
+}
+
+extension DesktopService {
+    fileprivate func wait(_ q: JSON, _ session: String) throws -> JSON {
+        try checkDesktopAccess()
+        guard let n = jsonInt(q["pid"]), let pid = pid_t(exactly: n), pid > 0,
+              q["windowId"] == nil || (jsonInt(q["windowId"]).flatMap(CGWindowID.init(exactly:)) ?? 0) > 0,
+              q["gone"] == nil || jsonBool(q["gone"]) != nil,
+              q["snapshotId"] == nil || (q["snapshotId"] as? String)?.isEmpty == false,
+              q["timeoutMs"] == nil || (jsonInt(q["timeoutMs"]).map { (0...60000).contains($0) } == true)
+        else { throw ServiceError("INVALID_REQUEST", "请检查 pid、windowId、gone 和 timeoutMs (0–60000)") }
+        let condition = try WaitCondition(q)
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        let start = clock(), deadline = start + Double(jsonInt(q["timeoutMs"]) ?? 10000) / 1000
+        let exited = ServiceError("PROCESS_EXITED", "目标进程已退出")
+        guard let birth = startTime(pid) else { throw exited }
+        let gone = jsonBool(q["gone"]) ?? false
+        let snapshot = actionSnapshot(q, session)
+        let requestedID = jsonInt(q["windowId"]).flatMap(CGWindowID.init(exactly:))
+        if let id = requestedID, let owner = onscreenWindowRecord(id)?.pid, owner != pid {
+            throw ServiceError("WINDOW_MISMATCH", "窗口不属于目标进程")
+        }
+        let initialWindows = windowInfosOf(pid)
+        let initialIDs = Set(q["baselineWindowIds"] as? [CGWindowID] ?? initialWindows.map(\.id))
+        var boundID = requestedID
+        switch condition {
+        case .state: boundID = boundID ?? snapshot?.target.id
+        case .text: boundID = boundID ?? initialWindows.first?.id
+        default: break
+        }
+        var brief = "尚无匹配窗口"
+        var watched: AXUIElement?
+        func check() throws {
+            try checkDesktopAccess()
+            if CancelSignal.requested != 0 { throw ServiceError("ENGINE_ABORTED","等待已取消") }
+            guard startTime(pid) == birth else { throw exited }
+        }
+        func evaluate(_ scanDeadline: TimeInterval) throws -> JSON? {
+            try check()
+            var guardedWindowID: CGWindowID?
+            if let watch = q["batchWatch"] as? JSON {
+                guardedWindowID = try checkWaitingWindows(watch, pid: pid, rootPid: q["expectedPid"] as? pid_t ?? pid, allowNew: q["newWindow"] as? Bool == true)
+            }
+            let wins = visibleWindows(pid: pid)
+            let scoped = wins.filter { boundID == nil || $0.target.id == boundID }
+            brief = "可见窗口 \(scoped.count)" + (boundID.map { "，windowId=\($0)" } ?? "")
+            var matched: VisibleWindow?
+            var note: String
+            switch condition {
+            case .newWindow:
+                let fresh: [VisibleWindow]
+                if q["batchWatch"] != nil {
+                    guard let verifiedID = guardedWindowID, !initialIDs.contains(verifiedID) else { return nil }
+                    fresh = wins.filter { $0.target.id == verifiedID }
+                } else {
+                    fresh = wins.filter { !initialIDs.contains($0.target.id) }
+                }
+                guard let w = fresh.first else { return nil }
+                matched = w; note = "新窗口"
+            case .title(let needle):
+                let hit = scoped.first { $0.title != "••••" && $0.title.localizedCaseInsensitiveContains(needle) }
+                guard (hit != nil) != gone else { return nil }
+                matched = hit ?? scoped.first; note = gone ? "标题已不再匹配" : "窗口标题已匹配"
+            case .text(let needle):
+                guard let w = scoped.first else {
+                    if gone, boundID != nil { return ["text": "目标窗口已消失", "windowId": boundID!] }
+                    return nil
+                }
+                boundID = w.target.id
+                let target = try DesktopTarget(["pid": n, "windowId": Int(w.target.id)])
+                let scan = WindowScan(root: target.root, target: target.window, menu: false, finder: false, includeCaptions: true,
+                                      until: scanDeadline)
+                let hit = scan.entries.first { e in
+                    guard !e.secret else { return false }
+                    if scan.partial != nil && (textInputRoles.contains(e.role) || e.role == "AXStaticText") { return false }
+                    let fields = [e.name, e.role] + e.state.filter { $0.hasPrefix("value=") }.map { String($0.dropFirst(6)) }
+                    guard fields.contains(where: { $0.localizedCaseInsensitiveContains(needle) }), let el = e.el else { return false }
+                    return !hasSensitiveContext(el)
+                }
+                brief += "，已扫描 \(scan.entries.count) 个 AX 条目"
+                guard (hit != nil) != gone, !gone || scan.partial == nil else { return nil }
+                matched = w; note = gone ? "文字已消失" : "已找到 \(hit!.role) «\(hit!.name)»"
+            case .state(let ref, let state):
+                if state["value"] != nil, snapshot?.entries.contains(where: { $0.ref == ref && $0.secret }) == true {
+                    throw ServiceError("SENSITIVE_VALUE", "敏感元素不支持等待 value")
+                }
+                guard let s = snapshot, s.birth == birth, s.pid == pid, let w = scoped.first, s.target.id == w.target.id,
+                      let e = s.entries.first(where: { $0.ref == ref }), let el = e.el,
+                      let target = try? DesktopTarget(["pid": n, "windowId": Int(w.target.id)]),
+                      let root = try? target.scopeRoot(s.scope), verifiedMember(el, of: root),
+                      AXIdentity(el).signature == e.signature else {
+                    guard gone else { throw ServiceError("STALE_REF","目标已变化，请重新观察") }
+                    matched = scoped.first
+                    note = "引用已消失"
+                    break
+                }
+                watched = el
+                if state["value"] != nil && (e.secret || AXIdentity(el).secret || hasSensitiveContext(el)) {
+                    throw ServiceError("SENSITIVE_VALUE", "敏感元素不支持等待 value")
+                }
+                let keys = ["checked":"AXValue","enabled":"AXEnabled","focused":"AXFocused","expanded":"AXExpanded",
+                            "selected":"AXSelected","value":"AXValue"]
+                var equal = true
+                for (key, expected) in state {
+                    guard let actual = attr(el, keys[key]!) else { return nil }
+                    if key == "checked", !["AXCheckBox","AXRadioButton","AXSwitch"].contains(e.role) { return nil }
+                    if key != "value", let flag = actual as? NSNumber { equal = equal && flag.boolValue == jsonBool(expected) }
+                    else if let a = actual as? String, let b = expected as? String { equal = equal && a == b }
+                    else if let a = actual as? NSNumber, let b = expected as? NSNumber { equal = equal && a == b }
+                    else { equal = false }
+                }
+                brief += "，\(ref) 状态\(equal ? "匹配" : "未匹配")"
+                guard equal != gone else { return nil }
+                matched = w; note = "\(ref) 状态条件已满足"
+            }
+            var result: JSON = ["text": note]
+            if let w = matched {
+                result["windowId"] = w.target.id
+                result["title"] = w.title
+                if let t = try? DesktopTarget(["pid": n, "windowId": Int(w.target.id)]) {
+                    let observed = try observe(["captions": true], t, session, explicit: false)
+                    result["snapshotId"] = observed["snapshotId"]
+                    result["refs"] = observed["refs"]
+                }
+            } else if let id = boundID { result["windowId"] = id }
+            return result
+        }
+        func receipt(_ match: JSON, _ via: String) throws -> JSON {
+            try check()
+            var r = match
+            let elapsed = via == "immediate" ? 0 : Int((clock() - start) * 1000)
+            r["matched"] = true; r["via"] = via; r["elapsedMs"] = elapsed
+            var line = "\(match["text"] ?? "") · \(via) \(elapsed)ms"
+            if let id = r["windowId"] { line += " windowId=\(id)" }
+            if let title = r["title"] as? String, !title.isEmpty { line += " «\(title)»" }
+            if let id = r["snapshotId"] { line += " snapshotId=\(id)" }
+            r["text"] = line
+            return r
+        }
+        if let match = try evaluate(deadline > start ? deadline : .infinity) { return try receipt(match, "immediate") }
+        guard deadline > start else { throw ServiceError("WAIT_TIMEOUT", brief) }
+        let app = AXUIElementCreateApplication(pid), flags = WaitNotifications()
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        let loop = CFRunLoopGetCurrent()
+        var observer: AXObserver?
+        var registered = [(AXUIElement, CFString)]()
+        let notifications = [kAXCreatedNotification,kAXUIElementDestroyedNotification,kAXValueChangedNotification,kAXTitleChangedNotification,
+                             kAXWindowCreatedNotification,kAXFocusedUIElementChangedNotification,kAXMainWindowChangedNotification]
+        let callback: AXObserverCallback = { _, _, _, ctx in
+            if let ctx = ctx { Unmanaged<WaitNotifications>.fromOpaque(ctx).takeUnretainedValue().received = true }
+        }
+        if AXObserverCreate(pid, callback, &observer) == .success, let obs = observer {
+            let ctx = Unmanaged.passUnretained(flags).toOpaque()
+            var sources = [app]
+            if let id = boundID, let w = initialWindows.first(where: { $0.id == id }), let root = matchingWindow(app,w) { sources.append(root) }
+            if let el = watched { sources.append(el) }
+            for el in sources {
+                AXUIElementSetMessagingTimeout(el, 0.15)
+                for name in notifications {
+                    guard clock() < deadline, CancelSignal.requested == 0 else { break }
+                    let status = AXObserverAddNotification(obs, el, name as CFString, ctx)
+                    if status == .success { registered.append((el, name as CFString)) }
+                    if status == .cannotComplete { break }
+                }
+            }
+            CFRunLoopAddSource(loop, AXObserverGetRunLoopSource(obs), .defaultMode)
+        }
+        defer {
+            if let obs = observer {
+                CFRunLoopRemoveSource(loop, AXObserverGetRunLoopSource(obs), .defaultMode)
+                for (el, name) in registered {
+                    AXUIElementSetMessagingTimeout(el, 0.15)
+                    // Releasing the observer also unregisters its remaining notifications.
+                    if AXObserverRemoveNotification(obs, el, name) == .cannotComplete { break }
+                }
+            }
+            withExtendedLifetime(flags) {}
+        }
+        // Start a poll before the deadline and always sample on the last wakeup.
+        // Registration or an AX round trip may have already exhausted the nominal wait.
+        repeat {
+            let remaining = deadline - clock()
+            let slice = min(0.2, max(0, remaining - min(0.05, (deadline-start)/4)))
+            if slice > 0 {
+                flags.received = false
+                if CFRunLoopRunInMode(.defaultMode, slice, true) == .finished { Thread.sleep(forTimeInterval: slice) }
+            }
+            let final = clock() >= deadline
+            if let match = try autoreleasepool(invoking: { try evaluate(final ? .infinity : deadline) }) {
+                return try receipt(match, flags.received ? "axObserver" : "poll")
+            }
+            if final { break }
+            if slice == 0 { Thread.sleep(forTimeInterval: max(0, deadline-clock())) }
+        } while true
+        try check()
+        throw ServiceError("WAIT_TIMEOUT", brief)
     }
 }

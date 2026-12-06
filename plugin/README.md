@@ -4,6 +4,10 @@ DeepSeek Harness 的 Mac 桌面插件。开启辅助功能后，DeepSeek V4 等�
 
 在 DSH 插件页添加 `dsh-mac-computer-use` 并重启。支持 macOS 11 起的 Apple 芯片和 Intel Mac。屏幕录制可选，仅用于截图与 OCR 补盲，授权后请重启 DSH。
 
-Accessibility-first Mac desktop control for DeepSeek Harness. The 14 desktop tools support text-only observations, verified controls, background menus and optional window OCR or screenshots.
+Accessibility-first Mac desktop control for DeepSeek Harness. The 16 desktop tools support text-only observations, verified controls, background menus and optional window OCR or screenshots.
 
 [使用说明与工具列表](https://github.com/OrderG-X/dsh-mac-computer-use)
+
+## 2.1.0
+
+用 `desktop_wait` 等待 AX 文字、标题、新窗口或控件状态。用 `desktop_batch` 连续执行 1–12 步，提交前统一校验，默认只在最后返回一次差异。设置页面板的 `demo` 接口实测计算器的纯文字操作耗时和 AX 条目数；已打开的计算器只读，截图数为零。
