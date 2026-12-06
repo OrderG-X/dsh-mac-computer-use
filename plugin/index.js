@@ -703,7 +703,7 @@ export function apply(ctx, config) {
     name:'desktop_wait', description:'等待窗口内 AX 文字、窗口标题、新窗口或引用状态。选一项条件。gone 可等待文字、标题或状态消失。',
     parameters:waitParams, output:{
       ...textOutput, schema:{...textOutput.schema, properties:{...textOutput.schema.properties,
-        matched:{type:'boolean'}, elapsedMs:{type:'integer'}, via:{enum:['immediate','axObserver','poll']},
+        matched:{type:'boolean'}, elapsedMs:{type:'integer'}, via:{type:'string', enum:['immediate','axObserver','poll']},
         windowId:{type:'integer'}, title:{type:'string'}, snapshotId:{type:'string'}}, required:['matched','elapsedMs','via','text']},
     }, presentCall:() => ({card:'generic',title:'Desktop wait',kind:'other'}),
     async execute(args, exec) {
