@@ -6,18 +6,18 @@ state.value = { oneOf: ['string','number','boolean'].map(type => ({ type })) }
 export const waitParams = {
   ...target, query: {type:'string'}, text: {type:'string'}, windowTitle: {type:'string'},
   newWindow: {type:'boolean'}, ref: {type:'string'}, snapshotId: {type:'string'},
-  state: {type:'object', properties:state, additionalProperties:false, minProperties:1},
-  timeoutMs: {type:'integer', minimum:0, maximum:60000}, gone: {type:'boolean'},
+  state: {type:'object', properties:state, additionalProperties:false, description:'至少提供一项期望状态'},
+  timeoutMs: {type:'integer', description:'超时毫秒数（0–60000）'}, gone: {type:'boolean'},
 }
 
 const ops = ['click','fill','type','key','menu','scroll','wait','observe']
 export function batchParams(tools) {
   const oneOf = ops.map(op => {
     const {properties, required} = tools.find(t => t.name === 'desktop_' + op).parameters
-    return {type:'object', properties:{op:{enum:[op]}, ...properties}, additionalProperties:false,
+    return {type:'object', properties:{op:{type:'string', enum:[op]}, ...properties}, additionalProperties:false,
       required:['op', ...(required || []).filter(k => k !== 'pid')]}
   })
-  return {...target, steps:{type:'array', required:true, minItems:1, maxItems:12, items:{oneOf}}, observe:{enum:modes,type:'string'}}
+  return {...target, steps:{type:'array', required:true, items:{oneOf}, description:'1–12 个顺序步骤'}, observe:{enum:modes,type:'string'}}
 }
 
 function conforms(v, s) {
@@ -25,12 +25,10 @@ function conforms(v, s) {
   if (s.enum && !s.enum.includes(v)) return false
   switch (s.type) {
     case 'object': return v != null && typeof v === 'object' && !Array.isArray(v) &&
-      Object.keys(v).length >= (s.minProperties ?? 0) &&
       (s.required || []).every(k => Object.hasOwn(v,k)) &&
       Object.entries(v).every(([k,x]) => Object.hasOwn(s.properties,k) && conforms(x,s.properties[k]))
-    case 'array': return Array.isArray(v) && v.length >= (s.minItems ?? 0) &&
-      v.length <= (s.maxItems ?? Infinity) && v.every(x => conforms(x,s.items))
-    case 'integer': return Number.isSafeInteger(v) && v >= (s.minimum ?? -Infinity) && v <= (s.maximum ?? Infinity)
+    case 'array': return Array.isArray(v) && v.every(x => conforms(x,s.items))
+    case 'integer': return Number.isSafeInteger(v)
     case 'number': return Number.isFinite(v)
     default: return !s.type || typeof v === s.type
   }
@@ -61,8 +59,11 @@ export function validate(args, schema, op) {
     }
     if ('ref' in s) valid(/^[ro]\d+$/.test(s.ref), name + '.ref')
     if ('snapshotId' in s) valid(nonblank(s.snapshotId), name + '.snapshotId')
+    if (name === 'batch') valid(s.steps.length >= 1 && s.steps.length <= 12, 'batch.steps')
     if (name === 'wait') {
       valid(count(s,['query','text','windowTitle','newWindow','ref']) === 1 && ('state' in s) === ('ref' in s), name)
+      if ('state' in s) valid(Object.keys(s.state).length >= 1, 'wait.state')
+      if ('timeoutMs' in s) valid(s.timeoutMs >= 0 && s.timeoutMs <= 60000, 'wait.timeoutMs')
       if ('ref' in s) valid(s.ref.startsWith('r'), 'wait.ref')
       else valid(!('snapshotId' in s), 'wait.snapshotId')
       if ('newWindow' in s) valid(s.newWindow && !s.gone, 'wait.newWindow')

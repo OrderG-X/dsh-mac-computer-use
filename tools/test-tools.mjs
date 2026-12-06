@@ -39,10 +39,21 @@ test('macOS 注册 16 个工具及参数契约，Linux/Windows 只挂设置路�
     drag: ['pid', 'x1', 'y1', 'x2', 'y2'], key: ['pid', 'keycode'],
   }
   assert.deepEqual([...tools.keys()].sort(), Object.keys(required).map(n => 'desktop_' + n).sort())
+  const allowedSchemaKeys = new Set(['type','oneOf','properties','required','additionalProperties','items','enum','const','description','title','default','examples'])
+  const checkSchema = (node, loc) => {
+    if (!node || typeof node !== 'object') return
+    for (const k of Object.keys(node)) assert.ok(allowedSchemaKeys.has(k), `${loc}.${k} 不在 DSH 支持的 JSON Schema 子集内`)
+    if ('enum' in node) assert.ok('type' in node || 'oneOf' in node, `${loc}.enum 必须声明 type 或 oneOf`)
+    if (node.properties) for (const [k, v] of Object.entries(node.properties)) checkSchema(v, `${loc}.properties.${k}`)
+    if (node.items) checkSchema(node.items, `${loc}.items`)
+    if (Array.isArray(node.oneOf)) node.oneOf.forEach((v, i) => checkSchema(v, `${loc}.oneOf[${i}]`))
+  }
   for (const [name, keys] of Object.entries(required)) {
     assert.equal(tool(name).parameters.type, 'object')
     assert.deepEqual(tool(name).parameters.required || [], keys)
     assert.equal(tool(name).presentCall({}).card, 'generic')
+    checkSchema(tool(name).parameters, `desktop_${name}.parameters`)
+    checkSchema(tool(name).output?.schema, `desktop_${name}.output`)
   }
   for (const platform of ['linux', 'win32']) {
     const registered = []
