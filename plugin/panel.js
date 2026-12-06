@@ -45,10 +45,11 @@ export async function panelState() {
   const base = { plugin: PKG_VERSION, platform: process.platform, showCursor: readConfig().showCursor !== false, installCmd: INSTALL_CMD, updateCmd: UPDATE_CMD }
   if (process.platform !== 'darwin') return base
   const bin = findBin()
-  const [perms, windows, features] = await Promise.all([
-    permissions(), bin ? countWindows(bin.path) : null, bin ? engineFeatures(bin.path) : new Set(),
+  const [status, windows, features] = await Promise.all([
+    permissions(5000, bin?.path), bin ? countWindows(bin.path) : null, bin ? engineFeatures(bin.path) : new Set(),
   ])
-  const outdated = ENGINE_FEATURES.some((f) => !features.has(f))
+  const { engineProtocol, ...perms } = status
+  const outdated = engineProtocol !== '2' || ENGINE_FEATURES.some((f) => !features.has(f))
   return { ...base, bin: bin && { source: bin.source, outdated }, overlay: overlayState(), perms, windows }
 }
 

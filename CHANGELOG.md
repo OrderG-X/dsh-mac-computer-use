@@ -2,6 +2,12 @@
 
 本文件汇总 `dsh-mac-computer-use` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mac-computer-use/releases)。
 
+## 2.0.0
+
+- 新增纯文字 AX 快照、控件引用、差分回执、表单填值和后台菜单。OCR 引用会在点击前再次核对文字和位置。
+- `desktop_observe` 可在稀疏窗口内自动补充 OCR。密码和敏感标签在观察与文字查找中脱敏。
+- 锁屏时拦截桌面操作。CLI 写操作支持取消，窗口截图和 OCR 保留对协议 2 的 `window-shot` 引擎的兼容。
+
 ## [v1.5.6](https://github.com/OrderG-X/dsh-mac-computer-use/releases/tag/v1.5.6) — 进程安全加固与 DSH 0.2.2 / 0.2.3 双代宿主鉴权（2026-12-05）
 
 ### 安全与稳定性

@@ -58,6 +58,8 @@ jobs:
           echo "PKG_TGZ=$PKG_TGZ" >> "$GITHUB_ENV"
           for a in $ASSETS; do cp "$PKG_TGZ" "$RUNNER_TEMP/out/$a"; done
           tar -tzf "$PKG_TGZ"
+      - name: Verify native engine built by npm prepack
+        run: node --test tools/test-native.mjs
       - name: Install and boot in DSH latest
         run: node .github/dsh-compat.mjs "$PKG_TGZ" --dsh latest
       - name: Publish to npm

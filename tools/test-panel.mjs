@@ -51,7 +51,7 @@ test('设置路由要求宿主鉴权，读状态使用隔离的引擎和权限�
   if (process.platform === 'darwin') {
     assert.deepEqual(body.bin, { source: 'env', outdated: false })
     assert.equal(body.windows, 2)
-    assert.deepEqual(body.perms, { screen: true, ax: false })
+    assert.deepEqual(body.perms, { screen: true, ax: false, sessionState: 'unlocked' })
     assert.deepEqual(body.overlay, { installed: false, running: false })
   }
 })
@@ -292,4 +292,39 @@ int main(int argc, char **argv) {
   fs.unlinkSync(pidFile)
   assert.equal(overlayState().running, false)
   signalTargets.delete(child.pid)
+})
+
+test('设置页实际摘要区分辅助功能、可选录屏、锁屏与引擎状态', () => {
+  const client = fs.readFileSync(new URL('../plugin/client.js', import.meta.url), 'utf8')
+  for (const [perms, expected, outdated] of [
+    [{ ax: true, screen: false }, /可以用了|Ready/, false],
+    [{ ax: null, screen: true }, /辅助功能|Accessibility/, false],
+    [{ ax: false, screen: true }, /辅助功能|Accessibility/, false],
+    [{ ax: true, sessionState: 'locked' }, /解锁|[Uu]nlock/, false],
+    [{ ax: true }, /引擎|engine/, true],
+  ]) {
+    let card
+    const state = { platform: 'darwin', bin: { outdated }, perms, windows: 2 }
+    const react = {
+      createElement: (type, props) => typeof type === 'function' ? type(props) : undefined,
+      useState: () => [state, () => {}], useEffect() {}, useRef: current => ({current}), useCallback: fn => fn,
+    }
+    const load = ({ factory }) => factory(id => id === 'react' ? react : null).apply({
+      effect: cb => cb(), slots: { register: (_slot, component) => { card = component } },
+    })
+    runInNewContext(client, { window: { __ModuleLoader__: { load } } })
+    assert.match(card({ view: 'summary' }), expected)
+  }
+})
+
+test('中英文插件说明和面板均指明辅助功能、录屏和解锁条件', () => {
+  const panel = fs.readFileSync(new URL('../plugin/client.js', import.meta.url),'utf8')
+  for (const [lang,access,screen,unlock] of [
+    ['zh', /辅助功能/, /屏幕录制可选/, /解锁/],
+    ['en', /Accessibility/, /Screen Recording is optional/, /Unlock/],
+  ]) {
+    const { meta } = JSON.parse(fs.readFileSync(new URL('../plugin/locale/'+lang+'.json', import.meta.url),'utf8'))
+    for (const condition of [access,screen,unlock]) assert.match(meta.description,condition)
+    assert.ok(panel.split('\n').some(line => line.includes('axHint:') && access.test(line) && unlock.test(line)))
+  }
 })

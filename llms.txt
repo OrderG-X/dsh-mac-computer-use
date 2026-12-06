@@ -1,20 +1,11 @@
-# DSH Mac Computer Use (dsh-mac-computer-use)
+# dsh-mac-computer-use 2.0.0
 
-> DeepSeek Harness plugin for macOS desktop automation. It registers eleven desktop tools backed by the local Swift engine `dsh-cu`. The settings panel shows engine and permission status and lets the user toggle the cursor overlay.
+Use DSH's desktop_* tools for native Mac apps and dialogs. Use dsh-chrome-bridge's browser_* tools for web page content. Text-only models including DeepSeek V4 can use the default observation.
 
-Repository and installation guide: https://github.com/OrderG-X/dsh-mac-computer-use
-Package: dsh-mac-computer-use · Author: OrderG-X · License: MIT
+1. desktop_status checks lock state, Accessibility and optional Screen Recording without requesting permission.
+2. desktop_windows lists pid and windowId. Pass both when targeting one of several windows.
+3. desktop_observe defaults to mode="ax". Read [rN] references and snapshotId. Use scope (window, focused, menu), query, diff, limit or maxChars to narrow output.
+4. desktop_click acts on a verified ref. desktop_fill sets value or clears a field. desktop_menu executes a path such as ["File","Save As..."]. Actions return element and window changes. On STALE_REF observe again. Use indices only within the latest observation.
+5. A window with fewer than three interactive AX elements can use local Vision OCR when capture is permitted. [oN] results are text with coordinates. Marked PNGs require mode="marks". desktop_find_text returns multiple matches. desktop_screenshot optionally saves a PNG to output.
 
-## Tools
-
-- `desktop_apps` lists running applications. `desktop_launch` opens an application in the background by name or bundle ID.
-- `desktop_windows` lists visible windows with process IDs, window IDs and screen coordinates.
-- `desktop_screenshot` captures the main display or a window. Its result explains how to map image coordinates to screen coordinates.
-- `desktop_find_text` locates text with OCR, optionally within one process. `desktop_observe` returns a numbered accessibility-element list and an annotated window image.
-- `desktop_click` targets coordinates, OCR text or an observed element number. Coordinate clicks go to the target process by default.
-- `desktop_type` sends text and `desktop_key` sends a macOS virtual keycode with optional modifiers.
-- `desktop_scroll` scrolls by lines at a screen coordinate. `desktop_drag` drags between two screen coordinates.
-
-## Runtime
-
-Packaged releases bundle the engine and cursor overlay. Set `DSH_CU_BIN` to use a separate engine with protocol version 2. On other platforms the plugin skips desktop tool registration.
+Accessibility is sufficient for the AX workflow. Unlock the Mac before acting. Enable Screen Recording and restart DSH for OCR and images. Desktop actions target the app in the background by default. Protocol 2 engines must advertise serve-v3 for snapshot actions.

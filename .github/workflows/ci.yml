@@ -40,6 +40,8 @@ jobs:
       - name: Pack
         working-directory: ${{ env.PKG_DIR }}
         run: npm pack --pack-destination "$RUNNER_TEMP" --silent
+      - name: Verify native engine built by npm prepack
+        run: node --test tools/test-native.mjs
       - uses: actions/upload-artifact@v4
         with:
           name: package

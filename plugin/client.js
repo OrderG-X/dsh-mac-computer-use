@@ -37,13 +37,15 @@ window.__ModuleLoader__.load({
     const zh = {
       checking: '正在检查…',
       ready: '可以用了',
-      needsPerm: '还差系统权限',
+      locked: 'Mac 已锁屏，请先解锁',
+      engine: '请检查或更新命令行引擎',
+      needsPerm: '请检查辅助功能权限',
       notInstalled: '还没装好',
       unsupported: '只支持 macOS',
       windows: '能看到 %n 个窗口',
       windowsUnknown: '命令行工具跑不起来，看不到窗口',
       summaryOn: '可以用了 · 能看到 %n 个窗口',
-      summaryPerm: '缺少系统权限，点开看怎么开',
+      summaryPerm: '辅助功能未开启或状态未知，点开查看',
       summaryOff: '找不到命令行工具，点开看怎么办',
       binTitle: '命令行工具 dsh-cu',
       binOk: '已装好',
@@ -55,13 +57,13 @@ window.__ModuleLoader__.load({
       copyInstall: '复制安装命令',
       copied: '安装命令已复制，到「终端」里粘贴回车，装完回来这里会自动更新',
       binOld: '可以更新',
-      binOutdated: '新版引擎截图更准：窗口被别的窗口挡住时，给元素编号、按文字找也能看到窗口本身。在「终端」里运行下面这条更新（现在的也能用）：',
+      binOutdated: '纯文字观察和安全引用需要新版引擎。可在终端运行下方命令更新。',
       copyUpdate: '复制更新命令',
       updateCopied: '更新命令已复制，到「终端」里粘贴回车，装完回来这里会自动更新',
-      screenTitle: '屏幕录制权限',
-      screenHint: '截图、按文字找按钮都要用。',
+      screenTitle: '屏幕录制（可选）',
+      screenHint: '仅截图与 OCR 补盲需要。授权后请重启 DSH。',
       axTitle: '辅助功能权限',
-      axHint: '点击、输入、按键、滚动、拖拽和按编号点都要用；没开的话这些操作会直接报错（系统会把它们丢掉）。',
+      axHint: '辅助功能用于读取控件、点击、输入和执行菜单。请解锁 Mac，并允许 DeepSeek Harness 使用辅助功能。',
       permOk: '已开',
       permMissing: '没开',
       permUnknown: '查不出来',
@@ -81,13 +83,15 @@ window.__ModuleLoader__.load({
     const en = {
       checking: 'Checking…',
       ready: 'Ready',
-      needsPerm: 'Missing system permissions',
+      locked: 'Mac is locked. Unlock it to continue.',
+      engine: 'Check or update the engine',
+      needsPerm: 'Check Accessibility permission',
       notInstalled: 'Not installed yet',
       unsupported: 'macOS only',
       windows: 'Can see %n window(s)',
       windowsUnknown: 'The command-line tool did not run, so no windows are visible',
       summaryOn: 'Ready · can see %n window(s)',
-      summaryPerm: 'Missing system permissions — open for steps',
+      summaryPerm: 'Check Accessibility permission — open for steps',
       summaryOff: 'Command-line tool not found — open for what to do',
       binTitle: 'Command-line tool dsh-cu',
       binOk: 'Installed',
@@ -99,13 +103,13 @@ window.__ModuleLoader__.load({
       copyInstall: 'Copy install command',
       copied: 'Install command copied. Paste it in Terminal; this page updates by itself once it is done',
       binOld: 'Update available',
-      binOutdated: 'The newer engine captures windows more accurately: numbering elements and finding text also see the window itself when another window covers it. Run this in Terminal to update (the current one still works):',
+      binOutdated: 'Text observations and verified references need the new engine. Run the command below in Terminal to update.',
       copyUpdate: 'Copy update command',
       updateCopied: 'Update command copied. Paste it in Terminal; this page updates by itself once it is done',
-      screenTitle: 'Screen Recording permission',
-      screenHint: 'Needed for screenshots and finding buttons by their text.',
+      screenTitle: 'Screen Recording (optional)',
+      screenHint: 'Used only for screenshots and OCR. Restart DSH after granting permission.',
       axTitle: 'Accessibility permission',
-      axHint: 'Needed for clicking, typing, keys, scrolling, dragging and clicking by number; without it these fail with an error (macOS drops them).',
+      axHint: 'Accessibility lets DSH read controls, click, type and use menus. Unlock your Mac and allow DeepSeek Harness in Accessibility settings.',
       permOk: 'On',
       permMissing: 'Off',
       permUnknown: 'Unknown',
@@ -213,7 +217,9 @@ window.__ModuleLoader__.load({
       if (s.platform && s.platform !== 'darwin') return 'unsupported'
       if (!s.bin) return 'off'
       const p = s.perms || {}
-      if (p.screen === false || p.ax === false || s.windows == null) return 'warn'
+      if (p.sessionState === 'locked') return 'locked'
+      if (s.bin.outdated || s.windows == null) return 'engine'
+      if (p.ax !== true) return 'warn'
       return 'on'
     }
 
@@ -224,6 +230,7 @@ window.__ModuleLoader__.load({
       if (p === 'checking') return t('checking')
       if (p === 'unsupported') return t('unsupported')
       if (p === 'off') return t('summaryOff')
+      if (p === 'locked' || p === 'engine') return t(p)
       if (p === 'warn') return t('summaryPerm')
       return fmt(t('summaryOn'), { n: state.windows })
     }
@@ -248,10 +255,10 @@ window.__ModuleLoader__.load({
         }
       }
 
-      const statusTitle = { checking: t('checking'), on: t('ready'), warn: t('needsPerm'), off: t('notInstalled'), unsupported: t('unsupported') }[p]
+      const statusTitle = { locked: t('locked'), engine: t('engine'), checking: t('checking'), on: t('ready'), warn: t('needsPerm'), off: t('notInstalled'), unsupported: t('unsupported') }[p]
       const status = h('div', { className: 'dcu-card' },
         h('div', { className: 'dcu-row' },
-          h('span', { className: 'dcu-dot', 'data-s': p === 'unsupported' ? 'off' : p === 'checking' ? 'idle' : p }),
+          h('span', { className: 'dcu-dot', 'data-s': p === 'unsupported' ? 'off' : p === 'checking' ? 'idle' : ['locked','engine'].includes(p) ? 'warn' : p }),
           h('div', { className: 'dcu-main' },
             h('div', { className: 'dcu-title' }, statusTitle),
             state && state.bin
@@ -271,7 +278,7 @@ window.__ModuleLoader__.load({
         title,
         value === true ? t('permOk') : value === false ? t('permMissing') : t('permUnknown'),
         h('p', { className: 'dcu-hint' }, hint),
-        value === false ? h(Btn, { disabled: busy, onClick: () => run({ action: 'openSettings', pane: key }, t('settingsOpened')) }, t('openSettings')) : null)
+        value !== true ? h(Btn, { disabled: busy, onClick: () => run({ action: 'openSettings', pane: key }, t('settingsOpened')) }, t('openSettings')) : null)
 
       const checklist = state && state.platform === 'darwin' ? h('div', { className: 'dcu-card' },
         state.bin && state.bin.outdated
@@ -283,8 +290,8 @@ window.__ModuleLoader__.load({
           : item('bin', 'off', t('binTitle'), null,
             h('div', null, h('p', { className: 'dcu-hint' }, t('binMissing')), h('div', { className: 'dcu-cmd' }, state.installCmd)),
             h(Btn, { primary: true, disabled: busy, onClick: () => run({ action: 'copyInstall' }, t('copied')) }, t('copyInstall'))),
-        permItem('screen', state.perms && state.perms.screen, t('screenTitle'), t('screenHint')),
         permItem('ax', state.perms && state.perms.ax, t('axTitle'), t('axHint')),
+        permItem('screen', state.perms && state.perms.screen, t('screenTitle'), t('screenHint')),
         item('overlay',
           state.overlay && state.overlay.running ? 'on' : state.overlay && state.overlay.installed ? 'idle' : 'warn',
           t('overlayTitle'), null,

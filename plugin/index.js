@@ -1,25 +1,11 @@
-/**
- * dsh-mac-computer-use —— 给 DSH 一组 Mac 桌面操作工具（视觉优先）
- *
- * 为什么不用 dsh-computer-use / cua-driver：那套依赖 macOS 无障碍树（AX），
- * 而这台机器上第三方二进制拿不到 AXWindow（锁屏时尤其明显）。这里改走**视觉路线**：
- *
- *   看窗口  → CGWindowList（不需要任何权限）
- *   看内容  → screencapture（DSH 已有屏幕录制权限）
- *   操作    → CGEvent 投递给目标进程（不移动真实鼠标、不抢前台）
- *
- * 这正是 Codex 那种 computer use 的做法，也是目前这台机器上唯一确定能走通的路。
- *
- * 底层引擎是 dsh-cu（Swift 单文件命令行，源码在仓库 tools/）。发版时编好放进安装包的 bin/，装上就能用；
- * 也可以用 install.sh 自己编到 ~/.dsh/bin/。
- * 本机环境（命令行在哪、权限、用户设置）在 setup.js；DSH 设置页的后端在 panel.js、前端在 client.js。
- */
+/** DSH Mac 桌面工具。窗口内优先使用 AX 快照和后台动作。 */
 
-import { spawn, execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import crypto from 'node:crypto'
+import { engineClient } from './engine-client.js'
 import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, FIFO, fifoOpen, overlayRunning, recordOverlayPid, clearOverlayPid, readConfig } from './setup.js'
 import { PANEL_ROUTE, panelHandler } from './panel.js'
 
@@ -108,18 +94,6 @@ function cursorSay(...cmds) {
   finally { try { fs.closeSync(fd) } catch {} }
 }
 
-/** 名牌上的短文字 */
-const short = (s, n = 14) => {
-  const t = String(s ?? '').replace(/\s+/g, ' ').trim()
-  return t.length > n ? t.slice(0, n - 1) + '…' : t
-}
-
-/** 输入的内容像不像密码：没有空格、没有中日韩文字的一串就不往屏幕上写 */
-const typedLabel = (text) => {
-  const t = String(text ?? '')
-  return /\s|[\u3000-\u9fff\uac00-\ud7af]/.test(t) ? `输入「${short(t, 12)}」` : `输入 ${t.length} 个字符`
-}
-
 /**
  * 跟引擎约定的协议版本（tools/dsh-cu.swift 的 ENGINE_PROTOCOL）。插件自带的引擎总是对得上；用 DSH_CU_BIN、开发目录里的引擎时
  * 两边可能对不上：旧引擎会把新参数当成输出路径、按旧单位滚动。所以第一次用引擎先核对，对不上就什么都不跑。
@@ -131,10 +105,10 @@ function engineKey(bin) {
   try { const st = fs.statSync(bin); return `${bin}:${st.mtimeMs}:${st.size}` } catch { return bin }
 }
 
-async function checkEngine(bin) {
+async function checkEngine(bin, signal) {
   const key = engineKey(bin)
   if (key === engineOk) return
-  const got = await exec(bin, ['version'], 10000).catch(() => '')
+  const got = await exec(bin, ['version'], 10000, signal).catch(() => { signal?.throwIfAborted(); return '' })
   if (got !== ENGINE_PROTOCOL) {
     throw new Error(
       `命令行引擎版本不对（插件要 ${ENGINE_PROTOCOL}，引擎${got ? `是 ${got.slice(0, 20)}` : '太旧、没有 version 命令'}），这次什么都没做。` +
@@ -145,64 +119,62 @@ async function checkEngine(bin) {
 
 /** 协议号不变的引擎增强（dsh-cu features）；旧引擎没这个命令就是空集合。按引擎文件缓存，重装后重新问 */
 let featureCache = { key: '', set: new Set() }
-async function engineFeatures() {
+async function engineFeatures(signal) {
   const bin = cuBin()
   const key = engineKey(bin)
   if (key !== featureCache.key) {
-    const out = await exec(bin, ['features'], 10000).catch(() => '')
+    const out = await exec(bin, ['features'], 10000, signal).catch(() => { signal?.throwIfAborted(); return '' })
     featureCache = { key, set: new Set(out.split('\n').map((l) => l.trim()).filter(Boolean)) }
   }
   return featureCache.set
 }
 
-/** 跑系统自带的小工具（screencapture / sips），不卡住 DSH */
-function execFileP(cmd, args, timeoutMs = 15000) {
-  return new Promise((resolve, reject) => {
-    execFile(cmd, args, { timeout: timeoutMs }, (err, out) => (err ? reject(err) : resolve(String(out))))
-  })
-}
-
-/**
- * 旧引擎（没重跑 install.sh，没有 shot --window）时插件自己截窗口本身：screencapture -l 窗口号，缩到「点」尺寸，
- * 坐标换算跟引擎一样「1 像素 = 1 点」。截不到、或出图比例对不上（同引擎的 fits）回 null，调用方退回按屏幕区域截
- */
-async function shootWindow(w, file) {
-  try {
-    await execFileP('/usr/sbin/screencapture', ['-x', '-o', '-l', String(w.windowId), file])
-    const dims = await execFileP('/usr/bin/sips', ['-g', 'pixelWidth', '-g', 'pixelHeight', file])
-    const pw = Number((/pixelWidth:\s*(\d+)/.exec(dims) || [])[1])
-    const ph = Number((/pixelHeight:\s*(\d+)/.exec(dims) || [])[1])
-    const sx = pw / w.width, sy = ph / w.height
-    if (!(sx >= 0.5 && Math.abs(sx - sy) < 0.05)) return null
-    if (pw !== w.width || ph !== w.height) {
-      await execFileP('/usr/bin/sips', ['-z', String(w.height), String(w.width), file, '--out', file])
-    }
-    return { x: w.x, y: w.y, width: w.width, height: w.height }
-  } catch {
-    return null
-  }
-}
-
-async function run(args, timeoutMs = 30000) {
+async function run(args, timeoutMs = 30000, signal) {
+  signal?.throwIfAborted()
   const bin = cuBin()
-  await checkEngine(bin)
-  return exec(bin, args, timeoutMs)
+  await checkEngine(bin, signal)
+  return exec(bin, args, timeoutMs, signal)
 }
 
-function exec(bin, args, timeoutMs) {
+function exec(bin, args, timeoutMs, signal) {
+  signal?.throwIfAborted()
   return new Promise((resolve, reject) => {
     const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] })
-    let out = '', err = ''
-    const timer = setTimeout(() => { try { child.kill('SIGKILL') } catch {} ; reject(new Error(`dsh-cu 超时（${timeoutMs}ms）`)) }, timeoutMs)
-    child.stdout.on('data', (d) => { out += d })
-    child.stderr.on('data', (d) => { err += d })
-    child.on('error', (e) => { clearTimeout(timer); reject(new Error(`起不来 dsh-cu: ${e.message}`)) })
-    child.on('close', (code) => {
+    let out = '', err = '', settled = false, aborted = false, escalating = false
+    const escalate = () => {
+      if (escalating) return
+      escalating = true
+      // 先发 SIGTERM 让引擎补发松开事件（如 mouseUp/keyUp），超时再强杀当前子进程
+      try { child.kill('SIGTERM') } catch {}
+      const ft = setTimeout(() => { try { child.kill('SIGKILL') } catch {} }, 400)
+      ft.unref?.()
+      child.once('close', () => clearTimeout(ft))
+    }
+    const finish = (fn, value) => {
+      if (settled) return
+      settled = true
       clearTimeout(timer)
-      if (code === 0) return resolve(out.trim())
+      signal?.removeEventListener('abort', onAbort)
+      fn(value)
+    }
+    const onAbort = () => {
+      aborted = true
+      escalate()
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+    const timer = setTimeout(() => {
+      escalate()
+      finish(reject, new Error(`dsh-cu 超时（${timeoutMs}ms）`))
+    }, timeoutMs)
+    child.stdout.setEncoding('utf8').on('data', (d) => { out += d })
+    child.stderr.setEncoding('utf8').on('data', (d) => { err += d })
+    child.on('error', (e) => finish(reject, aborted || signal?.aborted ? signal.reason : new Error(`起不来 dsh-cu: ${e.message}`)))
+    child.on('close', (code) => {
+      if (aborted || signal?.aborted) return finish(reject, signal.reason)
+      if (code === 0) return finish(resolve, out.trim())
       const e = new Error(err.trim() || out.trim() || `dsh-cu 退出码 ${code}`)
       e.exitCode = code                                   // 调用方按退出码区分（find 的 2 = 没找到）
-      reject(e)
+      finish(reject, e)
     })
   })
 }
@@ -241,28 +213,41 @@ const textOutput = {
 
 const present = (title) => (args) => ({ card: 'generic', title, kind: 'other', rawInput: args })
 
-/** render 是同步的，execute 里把附件引用存在这里，render 用 token 取回 */
-const shotRefs = new Map()
+const imageOutput = {
+  schema: { type: 'object', properties: { text: { type: 'string' }, attachment: { oneOf: [{ type: 'object' }, { type: 'string' }] } }, required: ['text'], additionalProperties: false },
+  render: (_args, result) => result.attachment
+    ? [{ type: 'text', text: result.text }, { type: 'image', attachment: result.attachment }]
+    : [{ type: 'text', text: result.text }],
+}
 
-/** OCR 找文字 → 屏幕坐标（dsh-cu find 的输出是 "序号\tx,y\t置信度\t文字"） */
-async function findText(text, pid) {
-  const a = ['find', text]
-  if (pid) a.push('--pid', String(pid))
-  let out
-  try {
-    out = await run(a, 60000)
-  } catch (e) {
-    // 只有退出码 2 才是「没找到」；没装、超时、没权限、截图失败都原样报，别都说成没找到
-    if (e.exitCode === 2) {
-      throw new Error(`没在屏幕上找到「${text}」${pid ? `（窗口 pid=${pid}）` : ''}。先 desktop_screenshot 看一眼现在是什么界面`)
-    }
-    throw new Error(`OCR 找字没做成：${e.message}`)
+async function findText(text, pid, windowId, limit = 20, signal) {
+  const args = ['find', text, '--all', '--limit', String(limit)]
+  if (pid != null) args.push('--pid', String(positiveInt(pid, 'pid')))
+  if (windowId != null) args.push('--window', String(positiveInt(windowId, 'windowId')))
+  // OCR 输出须经新版引擎的敏感文本脱敏与锁屏守卫，旧引擎拒绝并提示更新
+  await requireService(signal)
+  let raw
+  try { raw = await run(args, 60000, signal) } catch (err) {
+    if (err.exitCode === 2) throw new Error('没在屏幕上找到目标文字')
+    throw err
   }
-  const line = out.split('\n')[0]
-  const [idx, xy, conf, ...rest] = line.split('\t')
-  const [x, y] = (xy || '').split(',').map(Number)
-  if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error(`OCR 结果解析不了: ${line}`)
-  return { x, y, conf: conf || '?', text: rest.join('\t') || text }
+  return raw.split('\n').slice(0, limit).map(line => {
+    const [, xy, conf, ...words] = line.split('\t')
+    const [x, y] = (xy || '').split(',').map(Number)
+    if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('OCR 坐标无效')
+    return { x, y, conf, text: words.join('\t') }
+  })
+}
+
+async function requireWindowShot() {
+  if (!(await engineFeatures()).has('window-shot')) throw new Error('ENGINE_OUTDATED：窗口截图需要 window-shot')
+}
+
+async function requireService(signal) {
+  const bin = cuBin()
+  await checkEngine(bin, signal)
+  if (!(await engineFeatures(signal)).has('serve-v3')) throw new Error('ENGINE_OUTDATED：请更新插件或重新运行 ./install.sh 以启用 serve-v3')
+  return { bin, key: engineKey(bin) }
 }
 
 // 「x,y w×h」：副屏在主屏左边 / 上边时 x、y 是负数
@@ -284,6 +269,45 @@ function mapping(rect, k = 1) {
 /** 截图临时文件放这里：用户自己的临时目录下新建的 0700 子目录（别的账号读不到），用完整个删掉 */
 const privateDir = () => fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cu-'))
 const removeDir = (dir) => { try { fs.rmSync(dir, { recursive: true, force: true }) } catch {} }
+
+// A private, bounded disk cache keeps fallback paths usable across host restarts.
+const imageTTL = 15 * 60_000
+const imageCacheSize = 12
+const cacheName = /^[a-f0-9-]{36}-(\d+)\.png$/
+const imageCacheDir = () => path.join(os.tmpdir(), 'dsh-cu-images-' + process.getuid())
+let imageExpiry
+function pruneImages(dir, newest) {
+  const now = Date.now()
+  const files = fs.readdirSync(dir).flatMap(name => {
+    const match = cacheName.exec(name)
+    if (!match) return []
+    const file = path.join(dir, name)
+    const st = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false })
+    if (!st?.isFile() || String(st.ino) !== match[1]) return []
+    return [{ file, used: Number(st.atimeMs > st.mtimeMs ? st.atimeMs : st.mtimeMs) }]
+  }).sort((a, b) => Number(b.file === newest) - Number(a.file === newest) || b.used - a.used)
+  for (const [i, item] of files.entries()) {
+    if (i >= imageCacheSize || now - item.used >= imageTTL) fs.rmSync(item.file, { force: true })
+  }
+  clearTimeout(imageExpiry)
+  const kept = files.slice(0, imageCacheSize).filter(item => now - item.used < imageTTL)
+  if (kept.length) {
+    const next = Math.min(...kept.map(item => item.used + imageTTL))
+    imageExpiry = setTimeout(() => { try { pruneImages(dir) } catch {} }, Math.max(1, next - now)).unref()
+  }
+}
+
+function retainImage(file) {
+  const dir = imageCacheDir()
+  fs.mkdirSync(dir, { mode: 0o700, recursive: true })
+  const st = fs.lstatSync(dir)
+  if (!st.isDirectory() || st.uid !== process.getuid() || (st.mode & 0o077)) throw new Error('图片缓存目录权限异常')
+  const dest = path.join(dir, randomUUID() + '-' + fs.statSync(file, { bigint: true }).ino + '.png')
+  fs.utimesSync(file, new Date(), new Date())
+  fs.renameSync(file, dest)
+  pruneImages(dir, dest)
+  return dest
+}
 
 /** 正整数参数（插件手搓的 defineTool 不做入参校验，这里自己把关）；没给回 undefined */
 function positiveInt(value, name) {
@@ -331,24 +355,77 @@ export function windowChanges(before, after, pid) {
 
 export function apply(ctx, config) {
   trace('apply 被调用')
+  if (process.platform === 'darwin' && fs.existsSync(imageCacheDir())) {
+    try { pruneImages(imageCacheDir()) } catch {}
+  }
 
-  const snapWindows = () => run(['winlist'], 5000).then(parseWindows, () => null)
+  const client = engineClient(requireService)
+  ctx.effect?.(() => () => client.close(), 'dsh-mac-computer-use: engine')
+  const snapWindows = signal => run(['winlist'], 5000, signal).then(parseWindows, () => { signal?.throwIfAborted(); return null })
   /** 做一个动作，顺带回报窗口变化：模型不用每次再截图确认「点上没有、弹没弹窗」 */
-  async function report(pid, act) {
-    const before = await snapWindows()
+  async function report(pid, signal, act) {
+    const before = await snapWindows(signal)
     const text = await act()
     if (!before) return text
-    await sleep(400) // 等界面反应过来
-    const after = await snapWindows()
+    await sleep(100) // 等界面反应过来
+    const after = await snapWindows(signal)
     return after ? `${text}\n${windowChanges(before, after, Number(pid))}` : text
   }
 
+  const pidParam = { type: 'integer', required: true }
+  const windowParam = { type: 'integer', description: 'desktop_windows 返回的窗口号' }
+  const refParams = {
+    pid: pidParam, windowId: windowParam, ref: { type: 'string', description: '观察结果中的 rN 或 oN' },
+    index: { type: 'integer', description: '显式完整观察的行号，从 1 开始。可用 snapshotId 指定快照，省略时使用最近一次完整观察' },
+    snapshotId: { type: 'string' }, observe: { type: 'string', enum: ['diff','full','none'] },
+  }
+  async function routed(args, argv, signal) {
+    if (args.windowId != null || ['type', 'key', 'drag'].includes(argv[0])) {
+      await requireService(signal)
+    }
+    if (args.windowId != null) {
+      argv.push('--window', String(positiveInt(args.windowId, 'windowId')))
+    }
+    return run(argv, 30000, signal)
+  }
+  async function targetWindow(args) {
+    const pid = positiveInt(args.pid, 'pid'), id = positiveInt(args.windowId, 'windowId')
+    const wins = parseWindows(await run(['winlist']))
+    const w = wins.find(w => (!pid || w.pid === pid) && (!id || w.windowId === id))
+    if (!w) throw new Error('目标没有可见窗口或 windowId 不属于该进程')
+    return w
+  }
+  // Limit attachment bytes and bursts even if individual images are small.
+  const recentImages = []
+  async function attachment(file, text, temporary = true) {
+    const bytes = fs.statSync(file).size, now = Date.now()
+    while (recentImages.length && now - recentImages[0].time > 60000) recentImages.shift()
+    if (bytes <= 4 * 1024 * 1024 && recentImages.length < 6 && recentImages.reduce((n, i) => n + i.bytes, bytes) <= 8 * 1024 * 1024) {
+      const ticket = { time: now, bytes }
+      recentImages.push(ticket)
+      try {
+        const [ref] = await ctx.get?.('attachments')?.saveImages([{ data: fs.readFileSync(file), mediaType: 'image/png', name: path.basename(file) }]) || []
+        if (ref) return { text, attachment: ref }
+      } catch { /* Private file fallback. */ }
+      const idx = recentImages.indexOf(ticket)
+      if (idx >= 0) recentImages.splice(idx, 1)
+    }
+    return { text: text + '\n图片已保存到 ' + (temporary ? retainImage(file) : file) }
+  }
+  async function act(args, exec) {
+    if (args.ref != null && args.index != null) throw new Error('请选择 ref 或 index')
+    exec?.signal?.throwIfAborted()
+    if (cursorOn()) ensureCursor().catch(() => {})
+    if (args.index != null) positiveInt(args.index, 'index')
+    const { text } = await client.request({ ...args, op: 'act', noCursor: !cursorOn() }, exec)
+    return { text }
+  }
   const tools = [
     defineTool({
       name: 'desktop_windows',
       description:
         '列出当前屏幕上所有可见窗口，含 pid、窗口 id、应用名、标题和**屏幕坐标**（左上角 x,y 和宽高）。' +
-        '桌面操作前先用它拿到目标和坐标。不依赖无障碍权限，始终可用。',
+        '桌面操作前先用它拿到目标和坐标。仅开启辅助功能时也可读取应用提供的窗口标题。',
       parameters: {
         filter: { type: 'string', description: '可选：按应用名或标题过滤（不区分大小写）' },
       },
@@ -368,221 +445,145 @@ export function apply(ctx, config) {
     }),
 
     defineTool({
-      name: 'desktop_screenshot',
-      description:
-        '给屏幕或某个窗口截图，图片直接返回给你看。给了 pid 就只截那个应用最前面的窗口（在哪块屏都行，被别的窗口挡住也截得到它本身），' +
-        '否则截主显示器。图按「点」出（1 像素 = 1 点）：全屏图上的坐标就是屏幕坐标；窗口图的换算方式写在返回文字里。' +
-        '**先截图、看清按钮位置，再用 desktop_click 按坐标点** —— 这是推荐的工作方式。',
+      name: 'desktop_status',
+      description: '查询锁屏、辅助功能及可选的屏幕录制权限。只查询，不弹授权框。',
+      parameters: {}, output: textOutput, presentCall: present('Desktop status'),
+      async execute(_args, exec) {
+        const s = await client.request({ op: 'status' }, exec)
+        const next = s.sessionState === 'locked' ? '请先解锁 Mac。' : s.accessibility !== true
+          ? '请在系统设置中允许 DeepSeek Harness 使用辅助功能。' : '可用 desktop_windows 和 desktop_observe。'
+        return { text: JSON.stringify({ engineProtocol: s.engineProtocol, caps: s.caps, sessionState: s.sessionState,
+          accessibility: s.accessibility, screenRecording: s.screenRecording }) + '\n' + next + ' 屏幕录制可选，仅截图和 OCR 需要；授权后请重启 DSH。' }
+      },
+    }),
+    defineTool({
+      name: 'desktop_observe',
+      description: '默认以纯文字返回控件的 ref、名称和状态。仅 marks 附带蓝框标注图。可指定窗口、焦点或菜单。窗口中可交互控件少于三个且已授权录屏时，自动用 OCR 补充文字。',
       parameters: {
-        pid: { type: 'integer', description: '可选：只截这个进程的窗口' },
-        maxWidth: { type: 'integer', description: '可选：缩小到多少像素宽（默认不缩；缩了以后坐标要按返回文字里的倍数换算）' },
+        pid: pidParam, windowId: windowParam, scope: { type: 'string', enum: ['window','focused','menu'] },
+        mode: { type: 'string', enum: ['ax','marks'] }, query: { type: 'string' },
+        diff: { description: 'true 与上次比较，或提供 snapshotId', oneOf: [{ type: 'boolean' }, { type: 'string' }] },
+        limit: { type: 'integer', description: '默认 60，最多 200' }, maxChars: { type: 'integer', description: '默认 4000，最多 16000' },
       },
-      output: {
-        schema: {
-          type: 'object', additionalProperties: false,
-          properties: { text: { type: 'string' }, token: { type: 'string' } },
-          required: ['text', 'token'],
-        },
-        render: (_args, value) => {
-          const blocks = [{ type: 'text', text: value.text }]
-          const ref = shotRefs.get(value.token)
-          if (ref) { shotRefs.delete(value.token); blocks.push({ type: 'image', attachment: ref }) }
-          return blocks
-        },
+      output: { ...imageOutput, render: (args, r) => args.mode === 'marks' ? imageOutput.render(args, r) : textOutput.render(args, r) },
+      presentCall: present('Desktop observe'),
+      async execute(args, exec) {
+        const { pid, windowId, scope, query, diff, mode = 'ax' } = args
+        const q = { op: 'observe', pid, windowId, scope, query, mode, since: diff === true ? 'latest' : diff || undefined,
+          limit: positiveInt(args.limit, 'limit'), maxChars: positiveInt(args.maxChars, 'maxChars'), noCursor: !cursorOn() }
+        if (mode !== 'marks') return { text: (await client.request(q, exec)).text }
+        const dir = privateDir(), out = path.join(dir, 'marks.png')
+        try {
+          const { text } = await client.request({ ...q, out }, exec)
+          return await attachment(out, text)
+        } finally { removeDir(dir) }
       },
-      presentCall: present('Desktop screenshot'),
+    }),
+    defineTool({
+      name: 'desktop_click',
+      description: '用 ref 复核并操作控件，默认 press 并回读差异。也支持 OCR 文字或屏幕坐标。',
+      parameters: { ...refParams, action: { type: 'string', enum: ['press','focus','showMenu','increment','decrement'] },
+        text: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' },
+        global: { type: 'boolean', description: '仅坐标点击可显式移动真实鼠标' } },
+      output: textOutput, presentCall: present('Desktop click'),
+      async execute(args, exec) {
+        if (args.ref != null || args.index != null) return act(args, exec)
+        if (args.text) {
+          const w = await targetWindow(args)
+          const hits = await findText(args.text, w.pid, w.windowId, 2)
+          if (hits.length !== 1) throw new Error('文字匹配多个位置，请用 desktop_find_text 确定坐标')
+          return act({ ...args, windowId: w.windowId, x: hits[0].x, y: hits[0].y }, exec)
+        }
+        if (!Number.isFinite(args.x) || !Number.isFinite(args.y)) throw new Error('要么给 text，要么给 x 和 y，或使用 ref')
+        return act(args, exec)
+      },
+    }),
+    defineTool({
+      name: 'desktop_fill',
+      description: '用 ref 填写输入框并回读结果。value 替换原值，clear=true 单独使用时清空。',
+      parameters: { ...refParams, value: { type: 'string' }, clear: { type: 'boolean' } },
+      output: textOutput, presentCall: () => ({ card: 'generic', title: 'Desktop fill', kind: 'other' }),
+      async execute(args, exec) {
+        if (!args.ref && args.index == null) throw new Error('需要 ref 或 index')
+        const value = args.value ?? (args.clear === true ? '' : undefined)
+        if (typeof value !== 'string') throw new Error('需要 value 或 clear=true')
+        return act({ ...args, action: 'setValue', value }, exec)
+      },
+    }),
+    defineTool({
+      name: 'desktop_menu',
+      description: '在后台执行应用菜单。提供完整路径，如 文件>存储为… 或 ["File","Save As..."]。',
+      parameters: { pid: pidParam, windowId: windowParam, path: { required: true, oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] } },
+      output: textOutput, presentCall: present('Desktop menu'),
+      async execute({ pid, windowId, path }, exec) {
+        return { text: (await client.request({ op: 'menu', pid, windowId, path }, exec)).text }
+      },
+    }),
+    defineTool({
+      name: 'desktop_find_text',
+      description: '用本机 OCR 查找文字，返回匹配位置和置信度。可指定窗口及候选数量。',
+      parameters: { text: { type: 'string', required: true }, pid: { type: 'integer' }, windowId: windowParam, limit: { type: 'integer' } },
+      output: textOutput, presentCall: present('Desktop find text'),
+      async execute(args) {
+        const hits = await findText(args.text, args.pid, args.windowId, Math.min(200, positiveInt(args.limit, 'limit') || 20))
+        return { text: hits.map(h => '「' + h.text + '」@ (' + Math.round(h.x) + ', ' + Math.round(h.y) + ')  置信度 ' + h.conf).join('\n') }
+      },
+    }),
+    defineTool({
+      name: 'desktop_screenshot',
+      description: '需要查看图像时截取指定窗口或主显示器。可指定 PNG 保存路径。',
+      parameters: { pid: { type: 'integer' }, windowId: windowParam, maxWidth: { type: 'integer' }, output: { type: 'string' } },
+      output: imageOutput, presentCall: present('Desktop screenshot'),
       async execute(args) {
         const maxWidth = positiveInt(args.maxWidth, 'maxWidth')
-        const dir = privateDir()
-        const file = path.join(dir, 'shot.png')
-        let keep = false
+        const dir = privateDir(), file = path.join(dir, 'shot.png')
         try {
           const a = ['shot']
           let target = '主显示器'
-          let rect = null
-          if (args.pid) {
-            const wins = parseWindows(await run(['winlist'])).filter((w) => w.pid === Number(args.pid))
-            if (!wins.length) throw new Error(`pid ${args.pid} 没有可见窗口（应用没开窗口、窗口最小化了，或在别的桌面空间）`)
-            const w = wins[0]
-            target = `${w.app} «${w.title}»`
-            if ((await engineFeatures()).has('window-shot')) {
-              // 引擎按窗口号截窗口本身（被别的窗口挡住也行），截不到自己退回按屏幕区域截
-              a.push('--window', String(w.windowId))
-            } else {
-              // 旧引擎：插件自己按窗口号截；不行再让引擎按窗口所在那块屏的原点和缩放比裁（Retina / 副屏 / 负坐标都对）
-              rect = await shootWindow(w, file)
-              if (!rect) a.push('--rect', `${w.x},${w.y},${w.width},${w.height}`)
-            }
+          if (args.pid != null || args.windowId != null) {
+            if (args.windowId != null) await requireService()
+            else await requireWindowShot()
+            const w = await targetWindow(args)
+            target = w.app + ' «' + w.title + '»'
+            if (args.windowId != null) a.push('--window', String(w.windowId))
+            else a.push('--pid', String(w.pid))
           }
-          if (!rect) {
-            a.push('--out', file)                       // 放最后：万一碰上旧引擎（拿最后一个参数当输出路径）也只会写进私有目录
-            rect = parseRect(await run(a, 60000))
-            if (!rect) throw new Error('dsh-cu shot 没回截图范围：命令行引擎太旧，重新跑一遍 install.sh')
-          }
-          let buf = fs.readFileSync(file)
-          let k = 1
-          if (maxWidth && maxWidth < rect.width && buf.length > 200_000) {
+          const rect = parseRect(await run([...a, '--out', file], 60000))
+          if (!rect) throw new Error('引擎未返回截图范围')
+          let scale = 1
+          if (maxWidth && maxWidth < rect.width) {
             execFileSync('/usr/bin/sips', ['--resampleWidth', String(maxWidth), file, '--out', file], { stdio: 'ignore' })
-            buf = fs.readFileSync(file)
-            k = rect.width / maxWidth
+            scale = rect.width / maxWidth
           }
-          const note = `截图（${target} @(${rect.x},${rect.y}) ${rect.width}×${rect.height}，${Math.round(buf.length / 1024)}KB）\n${mapping(rect, k)}`
-          const attachments = ctx.get('attachments')
-          if (attachments) {
-            try {
-              const [ref] = await attachments.saveImages([{ data: buf, mediaType: 'image/png', name: `desktop-${Date.now()}.png` }])
-              const token = crypto.randomUUID()
-              shotRefs.set(token, ref)
-              if (shotRefs.size > 20) shotRefs.delete(shotRefs.keys().next().value)
-              return { text: note, token }
-            } catch { /* 落文件兜底 */ }
+          let dest = file
+          if (args.output) {
+            dest = path.resolve(args.output)
+            // Replacing a managed file gives it a new inode and transfers ownership to the caller.
+            if (path.dirname(dest) === imageCacheDir() && cacheName.test(path.basename(dest))) fs.renameSync(file, dest)
+            else fs.copyFileSync(file, dest)
           }
-          keep = true
-          return { text: `${note}\n（附件库不可用，已存到 ${file}）`, token: '' }
-        } finally {
-          if (!keep) removeDir(dir)
-        }
-      },
-    }),
-
-    defineTool({
-      name: 'desktop_click',
-      description:
-        '点击。**优先用 text**（OCR 找屏幕上的文字再点，最稳、不怕界面挪位置）；' +
-        '找不到文字再用 x/y 坐标（来自 desktop_screenshot 或 desktop_windows）。' +
-        '默认**投递给目标进程**（不移动你的真实鼠标、不抢前台）；某些应用不响应时加 global=true 走系统事件。' +
-        '点完会附一句窗口变化（新开 / 不见 / 标题变了 / 没变化）；输入、按键、拖拽也一样。',
-      parameters: {
-        pid: { type: 'integer', required: true, description: '目标进程 pid（来自 desktop_windows）' },
-        index: { type: 'integer', description: 'desktop_observe 给的编号 —— **最推荐**，比坐标稳' },
-        text: { type: 'string', description: '要点的文字（OCR 找它，例如「登录」「Continue」）' },
-        x: { type: 'integer', description: '屏幕坐标 X（左上原点），没给 text 时必填' },
-        y: { type: 'integer', description: '屏幕坐标 Y（左上原点），没给 text 时必填' },
-        global: { type: 'boolean', description: 'true = 走系统事件并移动真实鼠标（默认 false）' },
-      },
-      output: textOutput,
-      presentCall: present('Desktop click'),
-      async execute(args) {
-        if (args.index) {
-          await ensureCursor()
-          const a = ['click-index', String(args.pid), String(args.index)]
-          if (!cursorOn()) a.push('--no-cursor')
-          return { text: await report(args.pid, () => run(a)) }
-        }
-        let x = args.x, y = args.y, how = '坐标'
-        if (args.text) {
-          const hit = await findText(args.text, args.pid)
-          x = hit.x; y = hit.y; how = `文字「${hit.text}」`
-        }
-        if (x === undefined || y === undefined) throw new Error('要么给 text，要么给 x 和 y')
-        await ensureCursor()
-        cursorSay(args.text ? `label 点击 ${short(args.text)}` : 'label 点击')
-        const a = ['clickat', String(args.pid), String(Math.round(x)), String(Math.round(y))]
-        if (args.global) a.push('--global')
-        if (!cursorOn()) a.push('--no-cursor')
-        // 用引擎的真实结果：进程退出了、没辅助功能权限，引擎会报错，不能一律说点上了
-        return { text: await report(args.pid, async () => { const out = await run(a); return args.text ? `${out}（${how}）` : out }) }
-      },
-    }),
-
-    defineTool({
-      name: 'desktop_observe',
-      description:
-        '**桌面操作的首选第一步**：截取目标窗口，并把所有可点元素（按钮/输入框/链接/勾选框…）在图上用蓝色编号标出来，' +
-        '同时返回编号清单（编号 / 类型 / 文字 / 坐标）。' +
-        '看完直接 `desktop_click(pid, index=N)` 点第 N 个 —— 比猜坐标可靠得多。' +
-        '（原理：走 macOS 无障碍树枚举元素；锁屏时拿不到，那种情况请改用 desktop_screenshot + desktop_find_text。）',
-      parameters: {
-        pid: { type: 'integer', required: true, description: '目标进程 pid（来自 desktop_windows）' },
-        limit: { type: 'integer', description: '最多标多少个元素，默认 60' },
-      },
-      output: {
-        schema: {
-          type: 'object', additionalProperties: false,
-          properties: { text: { type: 'string' }, token: { type: 'string' } },
-          required: ['text', 'token'],
-        },
-        render: (_args, value) => {
-          const blocks = [{ type: 'text', text: value.text }]
-          const ref = shotRefs.get(value.token)
-          if (ref) { shotRefs.delete(value.token); blocks.push({ type: 'image', attachment: ref }) }
-          return blocks
-        },
-      },
-      presentCall: present('Desktop observe'),
-      async execute(args) {
-        const limit = positiveInt(args.limit, 'limit')
-        const dir = privateDir()
-        const out = path.join(dir, `observe-${args.pid}.png`)
-        let keep = false
-        try {
-          const a = ['observe', String(args.pid)]
-          if (limit) a.push('--limit', String(limit))
-          if (!cursorOn()) a.push('--no-cursor')
-          a.push('--out', out)                          // 放最后，理由同 desktop_screenshot
-          await ensureCursor()
-          cursorSay('label 查看窗口')
-          let raw
-          try {
-            raw = await run(a, 60000)
-          } catch (e) {
-            throw new Error(`${e.message}\n（如果应用没有窗口，或屏幕锁着，就用 desktop_screenshot + desktop_find_text）`)
-          }
-          const lines = raw.split('\n')
-          const file = lines[0]
-          const win = (lines.find((l) => l.startsWith('window\t')) || '').split('\t')[1] || ''
-          const items = lines.filter((l) => /^\d+\t/.test(l))
-          const text = `窗口 ${win}，共 ${items.length} 个可点元素：\n` +
-            items.map((l) => { const [i, role, label, xy] = l.split('\t'); return `  [${i}] ${role.replace('AX', '')} «${label}» @${xy}` }).join('\n')
-
-          const buf = fs.readFileSync(file)
-          const attachments = ctx.get('attachments')
-          if (attachments) {
-            try {
-              const [ref] = await attachments.saveImages([{ data: buf, mediaType: 'image/png', name: `observe-${args.pid}.png` }])
-              const token = crypto.randomUUID()
-              shotRefs.set(token, ref)
-              if (shotRefs.size > 20) shotRefs.delete(shotRefs.keys().next().value)
-              return { text, token }
-            } catch {}
-          }
-          keep = true
-          return { text: `${text}\n（附件库不可用，标注图在 ${file}）`, token: '' }
-        } finally {
-          if (!keep) removeDir(dir)
-        }
-      },
-    }),
-
-    defineTool({
-      name: 'desktop_find_text',
-      description:
-        'OCR 找屏幕上的文字，返回它的屏幕坐标（可以直接喂给 desktop_click）。' +
-        '界面里找不到元素、又不想靠猜坐标时用它。可以指定 pid 只在那个窗口里找。',
-      parameters: {
-        text: { type: 'string', required: true, description: '要找的文字（支持中英文）' },
-        pid: { type: 'integer', description: '可选：只在这个进程的窗口里找' },
-      },
-      output: textOutput,
-      presentCall: present('Desktop find text'),
-      async execute(args) {
-        const hit = await findText(args.text, args.pid)
-        return { text: `找到「${hit.text}」@ (${Math.round(hit.x)}, ${Math.round(hit.y)})  置信度 ${hit.conf}` }
+          const note = '截图（' + target + ' @(' + rect.x + ',' + rect.y + ') ' + rect.width + '×' + rect.height + '）\n' +
+            mapping(rect, scale) + (args.output ? '\n' + dest : '')
+          return await attachment(dest, note, !args.output)
+        } finally { removeDir(dir) }
       },
     }),
 
     defineTool({
       name: 'desktop_type',
-      description: '往目标进程输入文字（支持中文）。输入前通常要先用 desktop_click 点一下输入框。',
+      description: '往目标进程输入文字（支持中文）。输入前通常要先用 desktop_click 点一下输入框。指定的 windowId 须为该应用当前主窗。',
       parameters: {
+        windowId: windowParam,
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         text: { type: 'string', required: true, description: '要输入的文字' },
       },
       output: textOutput,
       presentCall: present('Desktop type'),
-      async execute(args) {
-        cursorSay(`label ${typedLabel(args.text)}`)
-        return { text: await report(args.pid, () => run(['type', String(args.pid), args.text])) }
+      async execute(args, exec) {
+        const signal = exec?.signal
+        signal?.throwIfAborted()
+        cursorSay('label 输入文字')
+        return { text: await report(args.pid, signal, () => routed(args, ['type', String(args.pid), args.text], signal)) }
       },
     }),
 
@@ -607,8 +608,10 @@ export function apply(ctx, config) {
       },
       output: textOutput,
       presentCall: present('Desktop launch'),
-      async execute(args) {
-        return { text: await run(['launch', args.target], 30000) }
+      async execute(args, exec) {
+        const signal = exec?.signal
+        signal?.throwIfAborted()
+        return { text: await run(['launch', args.target], 30000, signal) }
       },
     }),
 
@@ -616,6 +619,7 @@ export function apply(ctx, config) {
       name: 'desktop_scroll',
       description: '在目标窗口的 (x, y) 处滚动，单位是「行」（一般 3~10）。dy 为正向下滚、为负向上滚；dx 为正向右、为负向左（默认 0）。',
       parameters: {
+        windowId: windowParam,
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         x: { type: 'integer', required: true, description: '滚轮所在屏幕坐标 X' },
         y: { type: 'integer', required: true, description: '滚轮所在屏幕坐标 Y' },
@@ -624,14 +628,17 @@ export function apply(ctx, config) {
       },
       output: textOutput,
       presentCall: present('Desktop scroll'),
-      async execute(args) {
+      async execute(args, exec) {
+        const signal = exec?.signal
+        signal?.throwIfAborted()
         await ensureCursor()
+        signal?.throwIfAborted()
         cursorSay(`label ${args.dy < 0 ? '向上滚动' : '向下滚动'}`)
         // scroll-lines：单位是行、正=向下。旧引擎不认这个名字会直接报错，不会按像素反着滚
         const a = ['scroll-lines', String(args.pid), String(args.x), String(args.y), String(args.dy)]
         if (args.dx) a.push(String(args.dx))
         if (!cursorOn()) a.push('--no-cursor')
-        return { text: await run(a) }
+        return { text: await routed(args, a, signal) }
       },
     }),
 
@@ -639,6 +646,7 @@ export function apply(ctx, config) {
       name: 'desktop_drag',
       description: '从 (x1,y1) 拖到 (x2,y2)。用于拖文件、拖滑块、选中文本。',
       parameters: {
+        windowId: windowParam,
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         x1: { type: 'integer', required: true, description: '起点 X' },
         y1: { type: 'integer', required: true, description: '起点 Y' },
@@ -647,31 +655,37 @@ export function apply(ctx, config) {
       },
       output: textOutput,
       presentCall: present('Desktop drag'),
-      async execute(args) {
+      async execute(args, exec) {
+        const signal = exec?.signal
+        signal?.throwIfAborted()
         await ensureCursor()
+        signal?.throwIfAborted()
         cursorSay('label 拖拽')
         const a = ['drag', String(args.pid), String(args.x1), String(args.y1), String(args.x2), String(args.y2)]
         if (!cursorOn()) a.push('--no-cursor')
-        return { text: await report(args.pid, () => run(a)) }
+        return { text: await report(args.pid, signal, () => routed(args, a, signal)) }
       },
     }),
 
     defineTool({
       name: 'desktop_key',
       description:
-        '给目标进程发按键。keycode 用 macOS 虚拟键码（回车 36、Tab 48、Esc 53、空格 49、' +
+        '给目标进程发按键。指定的 windowId 须为该应用当前主窗。keycode 用 macOS 虚拟键码（回车 36、Tab 48、Esc 53、空格 49、' +
         '方向键 123-126、删除 51）。可加修饰键：cmd / shift / alt / ctrl，例如 cmd+shift 就是 ["cmd","shift"]。' +
         '目标在后台时，带 cmd 的全选 / 复制 / 粘贴这类系统快捷键多半不生效。',
       parameters: {
+        windowId: windowParam,
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         keycode: { type: 'integer', required: true, description: 'macOS 虚拟键码，例如回车 36' },
         flags: { type: 'array', items: { type: 'string' }, description: '修饰键：cmd / shift / alt / ctrl' },
       },
       output: textOutput,
       presentCall: present('Desktop key'),
-      async execute(args) {
+      async execute(args, exec) {
+        const signal = exec?.signal
+        signal?.throwIfAborted()
         const a = ['key', String(args.pid), String(args.keycode), ...(args.flags || [])]
-        return { text: await report(args.pid, () => run(a)) }
+        return { text: await report(args.pid, signal, () => routed(args, a, signal)) }
       },
     }),
   ]

@@ -1,8 +1,8 @@
 {
   "name": "dsh-mac-computer-use",
-  "version": "1.5.6",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Vision-first Mac computer use for DSH: window list, screenshots, OCR text targeting, numbered elements, background clicks and typing. Works without the accessibility tree.",
+  "description": "Accessibility-first Mac desktop control for DSH. Observe and act through text in the background, with optional window OCR and screenshots.",
   "license": "MIT",
   "author": "OrderG-X",
   "homepage": "https://github.com/OrderG-X/dsh-mac-computer-use",
@@ -22,12 +22,13 @@
     "./locale/*.json": "./locale/*.json"
   },
   "scripts": {
-    "test": "node --test ../tools/test-panel.mjs ../tools/test-tools.mjs",
+    "test": "node --test ../tools/test-panel.mjs ../tools/test-tools.mjs ../tools/test-native.mjs",
     "prepack": "node ../tools/build-bin.mjs"
   },
   "files": [
     "index.js",
     "setup.js",
+    "engine-client.js",
     "panel.js",
     "client.js",
     "cordis.patch.yml",
