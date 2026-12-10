@@ -44,7 +44,10 @@ export const INSTALL_CMD = 'git clone https://github.com/OrderG-X/dsh-mac-comput
 export const UPDATE_CMD = 'cd ~ && { [ -d dsh-mac-computer-use ] || git clone https://github.com/OrderG-X/dsh-mac-computer-use.git; } && cd dsh-mac-computer-use && git pull --ff-only && ./install.sh'
 
 /** 协议号不变的引擎增强（dsh-cu features）。缺了不拦着用，只在设置页提示「引擎可以更新」 */
-export const ENGINE_FEATURES = ['window-shot', 'serve-v3', 'wait-v1', 'batch-v1']
+export const ENGINE_FEATURES = [
+  'window-shot', 'serve-v3', 'wait-v1', 'batch-v1',
+  'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1',
+]
 
 /** 找不到二进制时的报错：必须自带公开安装步骤，不能只有本机才看得懂的路径提示。 */
 export const INSTALL_HINT = [

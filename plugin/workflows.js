@@ -35,10 +35,62 @@ function conforms(v, s) {
 }
 
 function valid(ok, field) {
-  if (!ok) throw new Error('INVALID_REQUEST：请检查 ' + field)
+  if (!ok) throw Object.assign(new Error('INVALID_REQUEST：请检查 ' + field), { code: 'INVALID_REQUEST' })
 }
 const nonblank = x => typeof x === 'string' && x.trim().length > 0
 const count = (s, keys) => keys.filter(k => Object.hasOwn(s,k)).length
+
+// ── 系统级快捷键护栏：默认拦截退出、强制退出、隐藏应用和 Apple 菜单，显式 allowSystemShortcut=true 才放行 ──
+const BLOCKED = 'SYSTEM_SHORTCUT_BLOCKED：'
+const OPT_IN = '，如需执行请显式传入 allowSystemShortcut=true'
+const flagSet = s => new Set(Array.isArray(s.flags) ? s.flags : typeof s.flags === 'string' ? [s.flags] : [])
+export const FINDER_TRASH_BLOCKED = BLOCKED + '默认拦截 Finder 清倒废纸篓（⇧⌘⌫）' + OPT_IN
+/** 所有 Node 侧护栏统一抛这个：调用方可按 err.code 区分护栏拦截与参数错误 */
+export const shortcutBlockedError = message => Object.assign(new Error(message), { code: 'SYSTEM_SHORTCUT_BLOCKED' })
+// Apple 菜单在 AX 里标题是 Apple，个别系统为空或苹果标志字符（U+F8FF）。
+// 先删掉一切 Unicode 空白与格式字符（含全角空格、不换行空格、U+0085 下一行、零宽字符、BOM、换行），防止绕过
+const APPLE_MENU = ['apple', '', '\uf8ff']
+export const isAppleMenuTitle = first => typeof first === 'string' &&
+  APPLE_MENU.includes(first.replace(/[\s\u0085\p{Cf}]+/gu, '').toLowerCase())
+
+/** 同步、零 IPC 的静态护栏：命中返回拦截原因，否则返回空串 */
+export function staticShortcutBlock(s, op) {
+  if (!s || s.allowSystemShortcut === true) return ''
+  if (op === 'key') {
+    const keycode = Number(s.keycode), flags = flagSet(s)
+    if (keycode === 12 && flags.has('cmd')) return '默认拦截退出应用（⌘Q）'
+    if (keycode === 53 && flags.has('cmd') && flags.has('alt')) return '默认拦截强制退出（⌥⌘⎋）'
+    if (keycode === 4 && flags.has('cmd') && [...flags].every(f => f === 'cmd' || f === 'alt')) return '默认拦截隐藏应用（⌘H / ⌥⌘H）'
+  }
+  if (op === 'menu') {
+    // 旧引擎（缺 input-v1）没有原生 Apple 菜单护栏，这里是唯一防线，与引擎能力无关一律执行
+    const first = Array.isArray(s.path) ? s.path[0] : typeof s.path === 'string' ? s.path.split('>')[0] : undefined
+    if (isAppleMenuTitle(first)) return '默认拦截 Apple 菜单（关机、重启、注销等）'
+  }
+  return ''
+}
+
+export function checkStaticShortcutGuard(s, op) {
+  const reason = staticShortcutBlock(s, op)
+  if (reason) throw shortcutBlockedError(BLOCKED + reason + OPT_IN)
+}
+
+/** 需要查进程表才能定夺的 ⇧⌘⌫：只有命中时才去问目标 pid 是不是 Finder，平时零开销 */
+export function isFinderTrashCandidate(s) {
+  if (!s || s.allowSystemShortcut === true || Number(s.keycode) !== 51) return false
+  const flags = flagSet(s)
+  return flags.has('cmd') && flags.has('shift')
+}
+
+/** desktop_observe 局部下钻：rootRef 只能从窗口观察的容器 ref 开始，与 diff、非窗口 scope 互斥 */
+export function checkDrill(s, name = 'observe') {
+  if (s.rootRef !== undefined) {
+    valid(typeof s.rootRef === 'string' && /^r\d+$/.test(s.rootRef), name + '.rootRef')
+    valid(s.diff === undefined, name + '.diff')
+    valid(s.scope === undefined || s.scope === 'window', name + '.scope')
+    if (s.snapshotId !== undefined) valid(nonblank(s.snapshotId), name + '.snapshotId')
+  } else valid(s.snapshotId === undefined, name + '.snapshotId')
+}
 
 // JSONL and argv tools accept the same strings, including nested batch parameters.
 export function rejectNul(value) {
@@ -79,6 +131,8 @@ export function validate(args, schema, op) {
           (!('text' in s) || nonblank(s.text)) && (refs || !s.action || s.action === 'press') && (!s.global || xy), 'click')
       }
     }
+    // 护栏先于普通校验：命中系统快捷键 / Apple 菜单一律报 SYSTEM_SHORTCUT_BLOCKED，而不是 INVALID_REQUEST
+    if (name === 'key' || name === 'menu') checkStaticShortcutGuard(s, name)
     if (name === 'key') valid(s.keycode >= 0 && s.keycode <= 65535 && (s.flags ?? []).every(f => ['cmd','shift','alt','ctrl'].includes(f)), 'key')
     if (name === 'scroll') valid([s.dx ?? 0,s.dy].every(x => x >= -2147483648 && x <= 2147483647), 'scroll')
     if (name === 'menu') {
@@ -86,6 +140,7 @@ export function validate(args, schema, op) {
       valid(parts.length >= 2 && parts.length <= 12 && parts.every(nonblank), 'menu.path')
     }
     if (name === 'observe' && typeof s.diff === 'string') valid(nonblank(s.diff), 'observe.diff')
+    if (name === 'observe') checkDrill(s)
   }
   check(args, op)
   for (const step of args.steps ?? []) check(step, step.op)
@@ -93,6 +148,12 @@ export function validate(args, schema, op) {
 
 const toolError = e => e instanceof Error ? e.message : String(e)
 const windowKey = w => w.pid + '/' + w.windowId
+const ACTION_OPS = ['click','key','type','fill','scroll','menu']
+// 强失效：动作几乎肯定没生效，继续跑后续步骤只会把错误放大，立刻停步
+const STRONG_FAILURES = {click:['suspected_noop'], type:['text_mismatch'], fill:['text_mismatch'], scroll:['scroll_direction_mismatch']}
+// 动作后至少观察这么久再放行下一步：引擎 settle 提前返回时，延迟弹出的模态框也必须在下一步动作前被 guard 抓到
+export const MODAL_WINDOW_MS = 100
+const CONFLICT = null
 
 export async function runBatch(args, send, execute, signal) {
   let identity = {}
@@ -110,10 +171,17 @@ export async function runBatch(args, send, execute, signal) {
   if (original.birth) identity = {expectedPid:args.pid,expectedBirth:original.birth}
   root.windowId = original.windowId ?? root.windowId
   const snapshots = new Map(), indices = new Map(), claimed = new Map(), lines = [], attachments = []
+  // pid/containerRef → 它所在的窗口与快照；同一 pid 下两扇窗出现同名容器 ref 即记为冲突，下钻时不猜窗口
+  const containers = new Map()
   function bind(pid, windowId, result) {
     if (!result.snapshotId) return
     const key = windowKey({pid,windowId})
-    for (const ref of result.refs ?? []) snapshots.set(key + '/' + ref, result.snapshotId)
+    for (const ref of [...(result.refs ?? []), ...(result.containerRefs ?? [])]) snapshots.set(key + '/' + ref, result.snapshotId)
+    if (windowId == null) return
+    for (const ref of result.containerRefs ?? []) {
+      const k = pid + '/' + ref, prev = containers.get(k)
+      containers.set(k, prev === CONFLICT || (prev && prev.windowId !== windowId) ? CONFLICT : {windowId, snapshotId:result.snapshotId})
+    }
   }
   bind(root.pid, root.windowId, original)
   function stop(w) {
@@ -150,8 +218,21 @@ export async function runBatch(args, send, execute, signal) {
       const waitingAllowance = step.newWindow ? (previousAllowance?.pid === pid ? previousAllowance : {pid}) : undefined
       inspect(await guard(view), waitingAllowance ?? previousAllowance, step.newWindow ? pid : previousPid)
       const before = view
-      const windowId = step.windowId ?? root.windowId
+      let windowId = step.windowId ?? root.windowId, owner
+      // 跨窗下钻：省略 windowId 时，按容器 ref 唯一归属的窗口补全；同名冲突直接报错不猜；显式 windowId 永远优先
+      if (step.op === 'observe' && step.rootRef !== undefined && step.windowId === undefined) {
+        const key = pid + '/' + step.rootRef
+        if (containers.has(key)) {
+          owner = containers.get(key)
+          if (!owner) throw new Error('INVALID_REQUEST：容器 ref 命中多扇窗口，请显式指定 windowId')
+          windowId = owner.windowId
+        } else if (args.windowId === undefined) {
+          // 批前来自另一扇窗的有效容器 ref：交由引擎按快照归属窗口解析，不强填为批次根窗
+          windowId = undefined
+        }
+      }
       const s = {...step, pid, windowId}
+      if (owner && !s.snapshotId) s.snapshotId = owner.snapshotId
       let allowance
       if (s.op === 'wait' && s.newWindow) {
         const baseline = previousAllowance?.pid === pid && previousBefore ? previousBefore : incoming
@@ -174,6 +255,12 @@ export async function runBatch(args, send, execute, signal) {
         const key = windowKey(s)
         s.snapshotId = s.index ? indices.get(key) : snapshots.get(key + '/' + s.ref)
       }
+      // 下钻接力：容器 ref 来自批内哪次观察，就带上那次的快照
+      if (s.op === 'observe' && !s.snapshotId && s.rootRef) {
+        const relayed = snapshots.get(windowKey(s) + '/' + s.rootRef)
+        if (relayed) s.snapshotId = relayed
+      }
+      const stepStartedAt = Date.now()
       const r = await execute(s, request)
       completed = true
       if (s.newWindow) {
@@ -188,9 +275,21 @@ export async function runBatch(args, send, execute, signal) {
       if (s.op === 'observe' && !s.diff && r.snapshotId) indices.set(windowKey({pid,windowId:r.windowId ?? windowId}), r.snapshotId)
       if (r.attachment) attachments.push(r.attachment)
       const detail = ['wait','observe'].includes(s.op) ? '\n' + r.text : ''
-      lines.push(label + '✓ ' + s.op + (s.ref ? ' ' + s.ref : '') + detail)
+      const unverified = r.verification?.status === 'unverified' ? r.verification : undefined
+      const strong = !!unverified && (STRONG_FAILURES[s.op] ?? []).includes(unverified.reason)
+      const hint = typeof unverified?.hint === 'string' && unverified.hint ? unverified.hint : ''
+      const note = unverified ? ' (' + (unverified.reason || 'unverified') + ')' + (hint && !strong ? '：' + hint : '') : ''
+      lines.push(label + (unverified ? '⚠ ' : '✓ ') + s.op + (s.ref ? ' ' + s.ref : '') + note + detail)
+      if (strong) throw new Error('VERIFICATION_FAILED：' + unverified.reason + (hint ? '：' + hint : ''))
       if (r.readError) throw new Error(r.readError + '：动作已执行，回读失败')
-      if (['click','key','type','fill','scroll','menu'].includes(s.op)) await new Promise(resolve => setTimeout(resolve, 100))
+      // 模态观察窗：旧引擎固定等 100ms；新引擎（带 verification）从真实投递后起算（不计前置 OCR 准备耗时），
+      // 仅补足到 100ms，settle 本身超过 100ms 则零额外延迟
+      if (ACTION_OPS.includes(s.op)) {
+        const postElapsed = typeof r.settledMs === 'number' ? r.settledMs
+          : (typeof r._postMs === 'number' ? r._postMs : Date.now() - stepStartedAt)
+        const pause = r.verification ? MODAL_WINDOW_MS - postElapsed : MODAL_WINDOW_MS
+        if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause))
+      }
       inspect(await guard(view), allowance, pid)
       const opened = s.op !== 'wait' && !!allowance
       previousBefore = opened ? before : undefined

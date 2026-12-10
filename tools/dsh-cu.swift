@@ -110,6 +110,10 @@ func requireAX() {
 /// 跟插件约定的协议版本（plugin/index.js 的 ENGINE_PROTOCOL）。参数或输出格式变了就两边一起加 1：
 /// 插件跟着 DSH 自动更新，引擎得手动重跑 install.sh，对不上时插件靠它拦住、不往下跑
 let ENGINE_PROTOCOL = 2
+let ENGINE_CAPS = [
+    "window-shot", "serve-v3", "wait-v1", "batch-v1",
+    "input-v1", "verify-v1", "drill-v1", "winstate-v1"
+]
 
 /// 光标浮层的 FIFO：本用户私有临时目录（DARWIN_USER_TEMP_DIR，0700）下，别的账号占不了也读不到。
 /// 插件（getconf DARWIN_USER_TEMP_DIR）和浮层用同一个算法
@@ -179,7 +183,7 @@ func limitArg(_ def: Int) -> Int {
 
 // Diagnostics stay available so the host can explain why desktop work is blocked.
 CancelSignal.install()
-if !["serve", "status", "version", "features"].contains(cmd) {
+if !["serve", "status", "version", "features", "key"].contains(cmd) {
     do { try requireUnlockedSession() } catch { fail(String(describing: error)) }
 }
 switch cmd {
@@ -189,7 +193,7 @@ case "version":
 
 case "features":
     // window-shot：observe / find --pid / shot --pid 按窗口号截窗口本身
-    print("window-shot\nserve-v3\nwait-v1\nbatch-v1")
+    print(ENGINE_CAPS.joined(separator: "\n"))
 
 case "serve":
     DesktopService().serve()
@@ -208,7 +212,7 @@ case "windows":
         let wins = (attr(ax, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
         for w in wins {
             let f = frame(w)
-            let t = str(w, kAXTitleAttribute as String) ?? ""
+            let t = redactedText(str(w, kAXTitleAttribute as String) ?? "")
             let box = f.map { "(\(Int($0.origin.x)),\(Int($0.origin.y)) \(Int($0.width))×\(Int($0.height)))" } ?? ""
             print("\(pid)\t\(name)\t\(t)\t\(box)")
         }
@@ -294,42 +298,32 @@ case "type":
     requireAX()
     let text = args.dropFirst(2).prefix(args.count >= 5 && args[args.count-2] == "--window" ? args.count-4 : args.count-2).joined(separator: " ")
     checkKeyboardWindow(pid)
-    guard postText(pid: pid, text) else {
-        if CancelSignal.requested != 0 { exit(143) }
-        fail("输入失败（造不出键盘事件，或目标进程中途退出了）")
-    }
+    do { try InputPoster.type(text, pid: pid) } catch { cliInputError(error) }
     print("已输入 \(text.count) 个字符")
 
 case "key":
-    guard args.count >= 3, let pid = pid_t(args[1]), let code = UInt16(args[2]) else { fail("用法: dsh-cu key <pid> <keycode> [cmd|shift|alt|ctrl]") }
-    requireAlive(pid)
-    requireAX()
-    var flags: CGEventFlags = []
-    for f in args.dropFirst(3) {
-        switch f {
-        case "cmd": flags.insert(.maskCommand)
-        case "shift": flags.insert(.maskShift)
-        case "alt": flags.insert(.maskAlternate)
-        case "ctrl": flags.insert(.maskControl)
-        default: break
-        }
+    guard args.count >= 3, let code = UInt16(args[2]) else { fail("用法: dsh-cu key <pid> <keycode> [cmd|shift|alt|ctrl] [--allow-system-shortcut]") }
+    var modifiers = Array(args.dropFirst(3))
+    if let window = modifiers.firstIndex(of: "--window") {
+        guard window + 1 < modifiers.count else { fail("WINDOW_MISMATCH") }
+        modifiers.removeSubrange(window...window+1)
     }
-    checkKeyboardWindow(pid)
-    if CancelSignal.requested != 0 { exit(143) }
-    let src = quietSource()
-    for down in [true, false] {
-        guard let e = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: down) else { fail("按键失败（造不出键盘事件）") }
-        e.flags = flags
-        e.postToPid(pid)
-        usleep(20_000)                                 // 投递是异步的：发完立刻退出，松键偶尔会被丢掉
-    }
-    if CancelSignal.requested != 0 { exit(143) }
-    if flags.contains(.maskCommand), NSRunningApplication(processIdentifier: pid)?.isActive == false {
-        // 后台应用收得到这一下（网页自己的快捷键能用），但全选 / 复制 / 粘贴这类走菜单的不执行。照实说，别谎报成功
-        print("已按键 \(code)（带 ⌘，目标在后台：全选、复制、粘贴这类系统快捷键多半没生效，请截图确认）")
-    } else {
-        print("已按键 \(code)")
-    }
+    let allow = modifiers.contains("--allow-system-shortcut")
+    modifiers.removeAll { $0 == "--allow-system-shortcut" }
+    do {
+        let flags = try KeyGuard.flags(modifiers)
+        try KeyGuard.check(code, flags, allow: allow)
+        try requireUnlockedSession()
+        guard let pid = pid_t(args[1]), pid > 0 else { fail("pid 要是正整数") }
+        try KeyGuard.checkFinder(code, flags, pid: pid, allow: allow)
+        requireAlive(pid)
+        requireAX()
+        checkKeyboardWindow(pid)
+        try InputPoster.key(code, flags: flags, pid: pid)
+        if flags.contains(.maskCommand), liveFrontmostPid() != pid {
+            print("已按键 \(code)（目标在后台，带 cmd 的快捷键可能无效，建议改用 desktop_menu）")
+        } else { print("已按键 \(code)") }
+    } catch { cliInputError(error) }
 
 case "find":
     // OCR 找文字 → 返回屏幕坐标。这是视觉路线真正好用的关键：
@@ -518,14 +512,9 @@ case "scroll", "scroll-lines":
         usleep(300_000)
         overlayPing("scroll \(dy < 0 ? -1 : 1)")
     }
-    // CGEvent 的滚轮值方向跟约定相反（wheel1 正 = 向上、wheel2 正 = 向左），所以取反
-    guard let e = CGEvent(scrollWheelEvent2Source: quietSource(),
-                          units: .line, wheelCount: 2, wheel1: -dy, wheel2: -dx, wheel3: 0) else { fail("造不出滚动事件") }
-    e.location = CGPoint(x: x, y: y)
-    let selected = cliWindow(pid, point: e.location).map { (number: Int64($0.id), origin: $0.rect.origin) }
-    tagWindow(e, window: selected ?? targetWindow(pid: pid, at: e.location), at: e.location)
-    e.postToPid(pid)
-    usleep(50_000)                                     // 投递是异步的：发完立刻退出，事件偶尔会被丢掉
+    let point = CGPoint(x: x, y: y)
+    do { try InputPoster.scroll(pid, point, dy: Int(dy), dx: Int(dx), window: cliWindow(pid, point: point)) }
+    catch { cliInputError(error) }
     print("已滚动 dy=\(dy) dx=\(dx) 行 @(\(Int(x)),\(Int(y)))")
 
 case "drag":
@@ -660,6 +649,12 @@ default:
     fail("不认识的命令: \(cmd)")
 }
 
+private func cliInputError(_ error: Error) -> Never {
+    if CancelSignal.requested != 0 { exit(143) }
+    if let e = error as? ServiceError { fail("\(e.code)：\(e.message)") }
+    fail(String(describing: error))
+}
+
 func cliWindow(_ pid: pid_t, point: CGPoint? = nil) -> WindowTarget? {
     let value = cmd == "type" ? (args.count >= 5 && args[args.count-2] == "--window" ? args.last : nil) : argValue("--window")
     guard let value = value else { return nil }
@@ -671,12 +666,13 @@ func cliWindow(_ pid: pid_t, point: CGPoint? = nil) -> WindowTarget? {
 func checkKeyboardWindow(_ pid: pid_t) {
     guard let w = cliWindow(pid) else { makeMainWindow(pid: pid); return }
     let app = AXUIElementCreateApplication(pid)
-    guard let target = matchingWindow(app, w), let main = axElement(attr(app, "AXFocusedWindow") ?? attr(app, "AXMainWindow")),
+    guard let target = matchingWindow(app, w), let main = axElement(attr(app, "AXMainWindow")),
           CFEqual(target, main) else { fail("WINDOW_MISMATCH: 键盘输入需要目标是应用的当前窗口") }
 }
 
 struct VisibleWindow {
     let pid: pid_t, target: WindowTarget, app: String, title: String, layer: Int
+    let titleFingerprint: String
     var json: JSON {
         ["pid": Int(pid), "windowId": target.id, "app": app, "title": title, "layer": layer,
          "x": target.rect.minX, "y": target.rect.minY, "width": target.rect.width, "height": target.rect.height]
@@ -718,8 +714,76 @@ func visibleWindows(titles: Bool = true, pid onlyPID: pid_t? = nil, includePanel
             title = axTitles[pid]?[target.id] ?? ""
         }
         return VisibleWindow(pid: pid, target: target, app: cleanText(row[kCGWindowOwnerName as String] as? String ?? "?"),
-                             title: sensitive(title) ? "••••" : cleanText(title), layer: layer)
+                             title: redactedText(title), layer: layer,
+                             titleFingerprint: titles ? Data(SHA256.hash(data: Data(title.utf8))).base64EncodedString() : "")
     }
+}
+
+private func allNormalWindows() -> [(pid: pid_t, target: WindowTarget)] {
+    let rows = CGWindowListCopyWindowInfo([.optionAll, .excludeDesktopElements], kCGNullWindowID) as? [JSON] ?? []
+    return rows.compactMap { row in
+        guard row[kCGWindowLayer as String] as? Int == 0, let pid = row[kCGWindowOwnerPID as String] as? pid_t,
+              let w = cgWindow(row), w.rect.width >= 50, w.rect.height >= 50 else { return nil }
+        return (pid, w)
+    }
+}
+
+// LaunchServices may cache isHidden while the JSONL loop is blocked on stdin.
+private func isHiddenApplication(_ app: AXUIElement, _ process: NSRunningApplication?) -> Bool {
+    (attr(app, "AXHidden") as? Bool) ?? (process?.isHidden == true)
+}
+
+private func offscreenReason(_ pid: pid_t, app: AXUIElement, id: CGWindowID?) -> ServiceError? {
+    let windows = attr(app, "AXWindows") as? [AXUIElement] ?? []
+    for w in windows {
+        AXUIElementSetMessagingTimeout(w, 0.15)
+        if (id == nil || id == axWindowNumber(w)), attr(w, "AXMinimized") as? Bool == true {
+            return ServiceError("WINDOW_OFFSCREEN", "目标窗口已最小化，无法直接操作")
+        }
+    }
+    if isHiddenApplication(app, NSRunningApplication(processIdentifier: pid)) {
+        return ServiceError("WINDOW_OFFSCREEN", "目标应用已隐藏，无法直接操作")
+    }
+    if allNormalWindows().contains(where: { $0.pid == pid && (id == nil || $0.target.id == id) }) {
+        return ServiceError("WINDOW_OFFSCREEN", "目标窗口位于其他桌面空间，无法直接操作")
+    }
+    return nil
+}
+
+private func windowList(_ q: JSON) -> JSON {
+    let pid = q["pid"] as? pid_t, titles = q["titles"] as? Bool != false
+    let visible = visibleWindows(titles: titles, pid: pid, includePanels: q["includePanels"] as? Bool == true)
+    var result: JSON = ["windows": visible.map(\.json)]
+    guard jsonBool(q["includeHidden"]) == true else { return result }
+    let allWindows = allNormalWindows()
+    let owners = Set(NSWorkspace.shared.runningApplications.map(\.processIdentifier)).union(allWindows.map(\.pid))
+    let apps = owners.sorted().filter { pid == nil || $0 == pid }.compactMap { NSRunningApplication(processIdentifier: $0) }
+        .filter { $0.activationPolicy == .regular }
+    let regular = Set(apps.map(\.processIdentifier))
+    var accounted = Set(visible.map { $0.target.id }), hidden: [JSON] = []
+    for process in apps {
+        let app = AXUIElementCreateApplication(process.processIdentifier)
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        let appHidden = isHiddenApplication(app, process)
+        for w in attr(app, "AXWindows") as? [AXUIElement] ?? [] {
+            AXUIElementSetMessagingTimeout(w, 0.15)
+            guard let id = axWindowNumber(w), !accounted.contains(id) else { continue }
+            let minimized = attr(w, "AXMinimized") as? Bool == true
+            guard minimized || appHidden else { continue }
+            accounted.insert(id)
+            var title = ""
+            if titles, let raw = str(w, "AXTitle"), !raw.isEmpty {
+                title = AXIdentity(w).secret ? "••••" : redactedText(raw)
+            }
+            hidden.append(["pid": Int(process.processIdentifier), "windowId": id, "app": cleanText(process.localizedName ?? "?"),
+                           "title": title, "state": minimized ? "minimized" : "hidden"])
+        }
+    }
+    result["hiddenWindows"] = hidden
+    if AXIsProcessTrusted() {
+        result["otherSpaceCount"] = Set(allWindows.filter { regular.contains($0.pid) && !accounted.contains($0.target.id) }.map { $0.target.id }).count
+    }
+    return result
 }
 
 /// 某个 pid 的普通窗口，前面的在前：窗口号 + 屏幕矩形（CGWindowList，不需要 AX）。
@@ -1102,8 +1166,12 @@ func postClick(pid: pid_t, at point: CGPoint, global: Bool = false, window: Wind
 /// 后台应用没有「当前窗口」时，发给它的按键没人接，打的字全丢（Chromium / Electron 必然这样，DSH 自己就是）。
 /// 用辅助功能把窗口设成它自己的主窗口：应用不会被激活、不抢前台，按键就有了去处。
 /// 给了坐标就设那个点上的窗口（点哪个窗口，之后的输入就进哪个），没给就设它现在的主窗口
-func makeMainWindow(pid: pid_t, at p: CGPoint? = nil) {
-    guard let app = NSRunningApplication(processIdentifier: pid), !app.isActive else { return }
+func makeMainWindow(pid: pid_t, at p: CGPoint? = nil, target explicit: AXUIElement? = nil) {
+    guard liveFrontmostPid() != pid else { return }
+    if let w = explicit {
+        _ = AXUIElementSetAttributeValue(w, kAXMainAttribute as CFString, kCFBooleanTrue)
+        return
+    }
     let ax = AXUIElementCreateApplication(pid)
     let wins = (attr(ax, kAXWindowsAttribute as String) as? [AXUIElement]) ?? []
     var target: AXUIElement?
@@ -1126,7 +1194,140 @@ enum CancelSignal {
     }
 }
 
-func postText(pid: pid_t, _ text: String) -> Bool {
+private enum KeyGuard {
+    static func flags(_ names: [String]) throws -> CGEventFlags {
+        let mapping: [String: CGEventFlags] = ["cmd":.maskCommand, "alt":.maskAlternate, "shift":.maskShift, "ctrl":.maskControl]
+        var flags: CGEventFlags = []
+        for name in names {
+            guard let flag = mapping[name] else { throw ServiceError("INVALID_REQUEST", "flags 只支持 cmd、shift、alt、ctrl") }
+            flags.insert(flag)
+        }
+        return flags
+    }
+
+    static var blocked: ServiceError { ServiceError("SYSTEM_SHORTCUT_BLOCKED", "默认拦截该系统快捷键，执行前需要显式授权") }
+
+    static func check(_ code: UInt16, _ flags: CGEventFlags, allow: Bool) throws {
+        guard !allow, flags.contains(.maskCommand) else { return }
+        if code == 12 || (code == 53 && flags.contains(.maskAlternate)) ||
+            (code == 4 && (flags == .maskCommand || flags == [.maskCommand,.maskAlternate])) { throw blocked }
+    }
+
+    static func checkFinder(_ code: UInt16, _ flags: CGEventFlags, pid: pid_t, allow: Bool) throws {
+        if !allow, code == 51, flags.contains([.maskCommand,.maskShift]),
+           NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" { throw blocked }
+    }
+}
+
+private func guardMenuItem(_ el: AXUIElement, app: AXUIElement, pid: pid_t, allow: Bool) throws {
+    guard !allow else { return }
+    let unavailable = ServiceError("MENU_UNAVAILABLE", "无法核验菜单项，请重新观察")
+    var current = el, top: AXUIElement?
+    for hop in 0...16 {
+        guard let role = str(current, "AXRole") else { throw unavailable }
+        if role == "AXMenuBarItem" { top = current }
+        if role == "AXMenuBar" || role == "AXWindow" || role == "AXApplication" { break }
+        guard hop < 16, let parent = axElement(attr(current, "AXParent")) else { throw unavailable }
+        current = parent
+    }
+    if let top = top {
+        guard let bar = axElement(attr(app, "AXMenuBar")), let apple = children(bar).first else { throw unavailable }
+        if CFEqual(top, apple) { throw KeyGuard.blocked }
+    }
+    var raw: CFTypeRef?
+    let status = AXUIElementCopyAttributeValue(el, "AXMenuItemCmdChar" as CFString, &raw)
+    var code: UInt16?
+    if status == .success, let key = raw as? String {
+        let codes: [String: UInt16] = ["q": 12, "h": 4, "\u{1b}": 53, "\u{8}": 51, "\u{7f}": 51]
+        code = codes[key.lowercased()]
+    } else if status != .noValue && status != .attributeUnsupported {
+        throw unavailable
+    }
+    if code == nil {
+        var vraw: CFTypeRef?
+        let vstatus = AXUIElementCopyAttributeValue(el, "AXMenuItemCmdVirtualKey" as CFString, &vraw)
+        if vstatus == .success, let n = vraw as? NSNumber, let vk = UInt16(exactly: n.intValue), [12, 4, 53, 51].contains(vk) {
+            code = vk
+        } else if vstatus != .noValue && vstatus != .attributeUnsupported && vstatus != .success {
+            throw unavailable
+        }
+    }
+    if code == nil {
+        var graw: CFTypeRef?
+        let gstatus = AXUIElementCopyAttributeValue(el, "AXMenuItemCmdGlyph" as CFString, &graw)
+        if gstatus == .success, let n = graw as? NSNumber {
+            let glyphs: [Int: UInt16] = [23: 51, 27: 53]
+            code = glyphs[n.intValue]
+        } else if gstatus != .noValue && gstatus != .attributeUnsupported && gstatus != .success {
+            throw unavailable
+        }
+    }
+    guard let code = code else { return }
+    guard let mods = attr(el, "AXMenuItemCmdModifiers") as? NSNumber else { throw unavailable }
+    let mask = mods.intValue
+    guard mask & 8 == 0 else { return }
+    var flags: CGEventFlags = .maskCommand
+    if mask & 1 != 0 { flags.insert(.maskShift) }
+    if mask & 2 != 0 { flags.insert(.maskAlternate) }
+    if mask & 4 != 0 { flags.insert(.maskControl) }
+    try KeyGuard.check(code, flags, allow: allow)
+    try KeyGuard.checkFinder(code, flags, pid: pid, allow: allow)
+}
+
+private var lastFrontmostPid: pid_t?
+private func liveFrontmostPid() -> pid_t? {
+    let system = AXUIElementCreateSystemWide()
+    var pid: pid_t = 0
+    if let app = axElement(attr(system, kAXFocusedApplicationAttribute as String)),
+       AXUIElementGetPid(app, &pid) == .success, pid > 0 { lastFrontmostPid = pid }
+    return lastFrontmostPid
+}
+
+private enum InputPoster {
+    static func checkCancellation() throws {
+        if CancelSignal.requested != 0 { throw ServiceError("ENGINE_ABORTED", "输入已取消") }
+    }
+
+    static func check(_ pid: pid_t) throws {
+        try checkCancellation()
+        guard startTime(pid) != nil else { throw ServiceError("PROCESS_EXITED", "目标进程已退出") }
+    }
+
+    static func key(_ code: UInt16, flags: CGEventFlags, pid: pid_t) throws {
+        try check(pid)
+        let src = quietSource()
+        guard let down = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: true),
+              let up = CGEvent(keyboardEventSource: src, virtualKey: code, keyDown: false)
+        else { throw ServiceError("ACTION_FAILED", "无法创建键盘事件") }
+        for event in [down, up] { event.flags = flags; event.postToPid(pid); usleep(20_000) }
+        // An issued command may itself close the application.
+        try checkCancellation()
+    }
+
+    static func scroll(_ pid: pid_t, _ point: CGPoint, dy: Int, dx: Int, window: WindowTarget?) throws {
+        try check(pid)
+        // CGEvent 行滚轮的正方向是向上、向左。
+        guard let event = CGEvent(scrollWheelEvent2Source: quietSource(), units: .line, wheelCount: 2,
+                                  wheel1: -Int32(max(-1000, min(1000, dy))), wheel2: -Int32(max(-1000, min(1000, dx))), wheel3: 0)
+        else { throw ServiceError("ACTION_FAILED", "无法创建滚动事件") }
+        event.location = point
+        let target = window.map { (number: Int64($0.id), origin: $0.rect.origin) } ?? targetWindow(pid: pid, at: point)
+        tagWindow(event, window: target, at: point)
+        event.postToPid(pid)
+        usleep(50_000)
+    }
+
+    static func type(_ text: String, pid: pid_t) throws {
+        try check(pid)
+        if !text.isEmpty, !postText(pid: pid, text) {
+            try check(pid)
+            throw ServiceError("ACTION_FAILED", "无法投递输入")
+        }
+        try checkCancellation()
+    }
+}
+
+private func postText(pid: pid_t, _ text: String) -> Bool {
     let src = quietSource()
     let units = Array(text.utf16)
     // AppKit 应用一个按键事件就能收下整段字。Chromium / Electron 在后台只认一个字符的按键，
@@ -1175,7 +1376,7 @@ func sessionState() -> String {
 func engineStatus() -> JSON {
     ["sessionState": sessionState(), "accessibility": AXIsProcessTrusted(),
      "screenRecording": CGPreflightScreenCaptureAccess(), "engineProtocol": String(ENGINE_PROTOCOL),
-     "caps": ["window-shot", "serve-v3", "wait-v1", "batch-v1"]]
+     "caps": ENGINE_CAPS]
 }
 
 func startTime(_ pid: pid_t) -> String? {
@@ -1199,6 +1400,11 @@ func axWindowNumber(_ window: AXUIElement) -> CGWindowID? {
     var id: CGWindowID = 0
     guard Symbol.get?(window, &id) == .success, id != 0 else { return nil }
     return id
+}
+
+private func equalElements(_ a: AXUIElement?, _ b: AXUIElement?) -> Bool {
+    if let a = a, let b = b { return CFEqual(a, b) }
+    return a == nil && b == nil
 }
 
 func sameFrame(_ a: CGRect, _ b: CGRect) -> Bool {
@@ -1241,8 +1447,12 @@ func cleanText(_ s: String) -> String {
 }
 
 func sensitive(_ string: String) -> Bool {
-    string.range(of: #"pass(word|code|wd|phrase)|\bpwd\b|\bpin\b|(api|access|private)[_\s-]?key|secret|token|one.?time|verification.?code|otp|密码|密碼|口令|密钥|密鑰|验证码|驗證碼"#,
+    string.range(of: #"pass(word|code|wd|phrase)|\bpwd\b|\bpin\b|(api|access|private)[_\s-]?key|secret|token|one.?time|verification.?code|otp|密码|密碼|口令|密钥|密鑰|验证码|驗證碼|\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"#,
                  options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+private func redactedText(_ text: String) -> String {
+    sensitive(text) ? "••••" : cleanText(text)
 }
 
 private var textInputRoles: Set<String> { ["AXTextField","AXTextArea","AXComboBox","AXSearchField"] }
@@ -1258,6 +1468,7 @@ struct AXIdentity {
     init(_ el: AXUIElement, role knownRole: String? = nil, inherited: Bool = false) {
         var readFailed = false
         func readOptional(_ target: AXUIElement, _ key: String) -> CFTypeRef? {
+            guard !ScanClock.expired else { readFailed = true; return nil }
             var out: CFTypeRef?
             let err = AXUIElementCopyAttributeValue(target, key as CFString, &out)
             if err == .success { return out }
@@ -1290,7 +1501,7 @@ struct AXIdentity {
         // Only an opaque fingerprint of the original identity persists for sensitive fields.
         let key = [role, subrole, id, name].joined(separator: "\u{1f}")
         signature = Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
-        self.name = secret ? "••••" : cleanText(name)
+        self.name = secret ? "••••" : redactedText(name)
     }
 }
 
@@ -1307,6 +1518,7 @@ final class AXBranch {
     let parent: AXBranch?
     let path: String
     let inheritedSecret: Bool
+    var candidate: ContainerCandidate?
     init(_ el: AXUIElement, parent: AXBranch?, path: String, inheritedSecret: Bool) {
         self.el = el; self.parent = parent; self.path = path; self.inheritedSecret = inheritedSecret
     }
@@ -1352,9 +1564,26 @@ struct AXSeen {
     }
 }
 
+final class ContainerCandidate {
+    let el: AXUIElement, role: String, name: String, signature: String, path: String, inheritedSecret: Bool
+    var unread = 0, ref = ""
+    init(_ el: AXUIElement, _ id: AXIdentity, path: String) {
+        self.el = el; role = id.role; name = id.name; signature = id.signature
+        self.path = path; inheritedSecret = id.secret
+    }
+    static func countUnread(_ count: Int, from parent: AXBranch?) {
+        var branch = parent
+        while let b = branch {
+            b.candidate?.unread += count
+            branch = b.parent
+        }
+    }
+}
+
 struct WindowScan {
     var entries: [Entry] = [], masks: [CGRect] = []
     var partial: String?
+    var containers: [ContainerCandidate] = []
     var sparse: Bool { entries.lazy.filter { $0.countsAsControl }.prefix(3).count < 3 }
     init(root: AXUIElement?, target: WindowTarget, menu: Bool, finder: Bool, branch: AXBranch? = nil, includeCaptions: Bool = false, until: TimeInterval = .infinity) {
         guard let root = root else { partial = "AX_UNAVAILABLE"; return }
@@ -1368,13 +1597,16 @@ struct WindowScan {
         }
         var seen = AXSeen(), visited = 0
         let rootSecret = (branch?.inheritedSecret ?? false) || hasSensitiveContext(root)
-        var stack = [(root, branch?.path ?? "", rootSecret, branch?.parent)]
+        // A local scan owns its candidate counts; never mutate candidates from a saved snapshot.
+        var stack = [(root, rootSecret ? "" : branch?.path ?? "", rootSecret, nil as AXBranch?)]
+        let containerRoles: Set<String> = ["AXScrollArea", "AXTable", "AXOutline", "AXList", "AXBrowser",
+                                          "AXWebArea", "AXTabGroup", "AXSplitGroup", "AXLayoutArea"]
         let actions: Set<String> = ["AXPress", "AXConfirm", "AXShowMenu", "AXIncrement", "AXDecrement"]
         let roles = INTERACTIVE.union(["AXRow", "AXCell", "AXOutlineRow", "AXMenuButton", "AXMenuBarItem"])
         var positions: [String: [Int]] = [:]
         while let (el, path, inherited, parent) = stack.popLast() {
             guard visited < 2500, ProcessInfo.processInfo.systemUptime < deadline else {
-                partial = visited >= 2500 ? "nodes" : "time"; break
+                partial = visited >= 2500 ? "nodes" : "time"; ContainerCandidate.countUnread(1, from: parent); break
             }
             guard seen.insert(el) else { continue }
             visited += 1
@@ -1388,7 +1620,7 @@ struct WindowScan {
                     if let r = box, !r.isEmpty { masks.append(r) }
                     else { partial = partial ?? "AX_UNAVAILABLE" }
                 }
-                if ScanClock.expired { partial = "time"; break }
+                if ScanClock.expired { partial = "time"; ContainerCandidate.countUnread(1, from: parent); break }
                 var names: CFArray?
                 _ = ScanClock.checked(AXUIElementCopyActionNames(el, &names))
                 let supported = Set(names as? [String] ?? [])
@@ -1407,14 +1639,14 @@ struct WindowScan {
                         if let n = v as? NSNumber {
                             if ["AXCheckBox","AXRadioButton","AXSwitch"].contains(id.role) { states.append("checked=\(n.boolValue)") }
                             states.append("value=\(n)")
-                        } else if let t = v as? String { states.append("value=\(cleanText(t))") }
+                        } else if let t = v as? String { states.append("value=\(redactedText(t))") }
                     }
                     let chrome = id.role == "AXWindow" || ["AXCloseButton","AXMinimizeButton","AXZoomButton","AXFullScreenButton"].contains(id.subrole)
                     let structural = ["AXStaticText","AXRow","AXCell","AXOutlineRow"].contains(id.role)
                     let actionable = !actions.isDisjoint(with: supported)
                     let control = id.role == "AXGroup" ? supported.contains("AXPress") : (interactive && (!structural || actionable))
                     let e = Entry(parent: parent, countsAsControl: !chrome && control, captionOnly: caption, el: el, role: id.role,
-                                  name: caption && id.name.isEmpty ? cleanText(str(el, "AXValue") ?? "") : id.name, signature: id.signature, parentPath: path,
+                                  name: caption && id.name.isEmpty ? redactedText(str(el, "AXValue") ?? "") : id.name, signature: id.signature, parentPath: path,
                                   rect: box, press: supported.contains("AXPress"), secret: id.secret, state: states)
                     // Search neighbouring 8pt buckets as coincident centres can straddle a boundary.
                     if let r = box, !r.isEmpty {
@@ -1448,15 +1680,21 @@ struct WindowScan {
                     } else { entries.append(e) }
                 }
             }
-            if ScanClock.expired { partial = "time"; break }
+            if ScanClock.expired { partial = "time"; ContainerCandidate.countUnread(1, from: parent); break }
             var count: CFIndex = 0
             let result = AXUIElementGetAttributeValueCount(el, "AXChildren" as CFString, &count)
             guard result == .success, count > 0 else {
                 if [.cannotComplete,.invalidUIElement,.failure].contains(result) { partial = "AX_UNAVAILABLE" }
                 continue
             }
+            let branch = AXBranch(el, parent: parent, path: path, inheritedSecret: inherited)
+            if let id = identity, containerRoles.contains(id.role) || (id.role == "AXGroup" && count >= 8) {
+                let candidate = ContainerCandidate(el, id, path: path)
+                branch.candidate = candidate
+                containers.append(candidate)
+            }
             let take = min(count, max(0, 2500 - visited - stack.count))
-            if take < count { partial = "nodes" }
+            if take < count { partial = "nodes"; ContainerCandidate.countUnread(count - take, from: branch) }
             guard take > 0 else { continue }
             var raw: CFArray?
             guard AXUIElementCopyAttributeValues(el, "AXChildren" as CFString, 0, take, &raw) == .success else {
@@ -1467,12 +1705,12 @@ struct WindowScan {
                 context = String((path.isEmpty ? id.name : path + "/" + id.name).suffix(100))
             }
             let childSecret = identity?.secret ?? true
-            let branch = AXBranch(el, parent: parent, path: path, inheritedSecret: inherited)
             let siblings = raw as? [AXUIElement] ?? []
             if siblings.count < take { partial = partial ?? "AX_UNAVAILABLE" }
             let labelled = sensitiveSiblings(siblings, incomplete: siblings.count < count)
             for i in siblings.indices.reversed() { stack.append((siblings[i], context, childSecret || labelled.contains(i), branch)) }
         }
+        for (_, _, _, parent) in stack { ContainerCandidate.countUnread(1, from: parent) }
         if !includeCaptions { entries.removeAll(where: \.captionOnly) }
     }
 }
@@ -1757,7 +1995,8 @@ struct Snapshot {
     let session: String, pid: pid_t, birth: String, target: WindowTarget
     let scope: String, query: String, limit: Int, maxChars: Int
     let entries: [Entry], reason: String?, source: String, observed: Bool, indexed: Bool
-    let localRoot: AXUIElement?
+    let localRoot: AXUIElement?, inheritedSecret: Bool
+    let containers: [ContainerCandidate]
 }
 
 struct DesktopTarget {
@@ -1769,7 +2008,7 @@ struct DesktopTarget {
         return rows?.first?[kCGWindowName as String] as? String ?? ""
     }
     init(_ request: JSON, stale: Bool = false) throws {
-        guard let number = request["pid"] as? Int, let pid = pid_t(exactly: number), pid > 0 else {
+        guard let number = jsonInt(request["pid"]), let pid = pid_t(exactly: number), pid > 0 else {
             throw ServiceError("INVALID_REQUEST", "pid 要是正整数")
         }
         let invalid = ServiceError(stale ? "STALE_REF" : "WINDOW_UNAVAILABLE", "进程或目标窗口已变，请重新观察")
@@ -1780,13 +2019,22 @@ struct DesktopTarget {
         let wins = rows.map(\.target)
         let selected: WindowTarget?
         if let value = request["windowId"] {
-            guard let n = value as? Int, let id = CGWindowID(exactly: n), id > 0 else { throw invalid }
+            guard let n = jsonInt(value), let id = CGWindowID(exactly: n), id > 0 else { throw ServiceError("INVALID_REQUEST", "windowId 要是正整数") }
             selected = wins.first { $0.id == id }
         } else if request["op"] as? String == "act", request["ref"] == nil, request["index"] == nil,
                   let x = request["x"] as? Double, let y = request["y"] as? Double {
             selected = wins.first { $0.rect.contains(CGPoint(x: x, y: y)) }
+        } else if request["op"] as? String == "input", request["kind"] as? String == "scroll",
+                  let x = request["x"] as? Double, let y = request["y"] as? Double {
+            selected = wins.first { $0.rect.contains(CGPoint(x: x, y: y)) } ?? wins.first
+        } else if request["op"] as? String == "input", let main = axElement(attr(app, "AXMainWindow")), let id = axWindowNumber(main) {
+            selected = wins.first { $0.id == id } ?? wins.first
         } else { selected = wins.first }
-        guard let w = selected, !w.rect.isEmpty else { throw invalid }
+        guard let w = selected, !w.rect.isEmpty else {
+            if (request["windowId"] != nil || wins.isEmpty), startTime(pid) == birth,
+               let reason = offscreenReason(pid, app: app, id: windowID(request["windowId"])) { throw reason }
+            throw invalid
+        }
         self.pid = pid; self.birth = birth; self.app = app; window = w
         root = matchingWindow(app, w)
         others = wins.map(\.id).filter { $0 != w.id }
@@ -1815,8 +2063,13 @@ func checkDesktopAccess() throws {
     if !AXIsProcessTrusted() { throw ServiceError("AX_DENIED", "请在系统设置的辅助功能中允许 DeepSeek Harness") }
 }
 
-func windowTitles(_ pid: pid_t) -> [CGWindowID: String] {
-    Dictionary(visibleWindows(pid: pid).map { ($0.target.id, $0.title) }, uniquingKeysWith: { first, _ in first })
+private func windowTitles(_ pid: pid_t) -> (display: [CGWindowID: String], fingerprints: [CGWindowID: String]) {
+    var display: [CGWindowID: String] = [:], fingerprints: [CGWindowID: String] = [:]
+    for w in visibleWindows(pid: pid) {
+        display[w.target.id] = w.title
+        fingerprints[w.target.id] = w.titleFingerprint
+    }
+    return (display, fingerprints)
 }
 
 private func isModal(_ el: AXUIElement) -> Bool {
@@ -1882,6 +2135,303 @@ private func pidValue(_ value: Any?) -> pid_t? {
     (value as? pid_t) ?? jsonInt(value).flatMap(pid_t.init(exactly:))
 }
 
+private enum InputCommand {
+    case type(String), key(UInt16, CGEventFlags), scroll(CGPoint, Int, Int)
+
+    init(_ q: JSON) throws {
+        let invalid = ServiceError("INVALID_REQUEST", "请检查 kind、text、keycode、flags 或滚动参数")
+        let flags: CGEventFlags
+        if let raw = q["flags"] {
+            guard let names = raw as? [String] else { throw invalid }
+            flags = try KeyGuard.flags(names)
+        } else { flags = [] }
+        switch q["kind"] as? String {
+        case "key":
+            guard let code = jsonInt(q["keycode"]).flatMap(UInt16.init(exactly:)) else { throw invalid }
+            let allow = jsonBool(q["allowSystemShortcut"]) == true
+            try KeyGuard.check(code, flags, allow: allow)
+            guard let pid = jsonInt(q["pid"]).flatMap(pid_t.init(exactly:)), pid > 0 else { throw invalid }
+            try KeyGuard.checkFinder(code, flags, pid: pid, allow: allow)
+            self = .key(code, flags)
+        case "type":
+            guard let text = q["text"] as? String else { throw invalid }
+            self = .type(text)
+        case "scroll":
+            guard let x = q["x"] as? Double, let y = q["y"] as? Double, x.isFinite, y.isFinite,
+                  jsonBool(q["x"]) == nil, jsonBool(q["y"]) == nil,
+                  let dy = jsonInt(q["dy"]), q["dx"] == nil || jsonInt(q["dx"]) != nil else { throw invalid }
+            self = .scroll(CGPoint(x: x, y: y), dy, jsonInt(q["dx"]) ?? 0)
+        default: throw invalid
+        }
+        guard q["noCursor"] == nil || jsonBool(q["noCursor"]) != nil,
+              q["allowSystemShortcut"] == nil || jsonBool(q["allowSystemShortcut"]) != nil else { throw invalid }
+    }
+}
+
+private final class ChangeWatcher {
+    private var observer: AXObserver?
+    private var registrations: [(AXUIElement, CFString)] = []
+    private var sources = AXSeen()
+    private var latestEvent: TimeInterval?
+    private var noisyNames = Set<String>()
+    private var sampleCounts: [String: Int]?
+    var evidence: Bool { latestEvent != nil }
+    var available: Bool { observer != nil && !registrations.isEmpty }
+    var actionTimedOut = false
+    private(set) var menuTarget: ElementProbe?
+
+    func armMenuItem(_ el: AXUIElement) {
+        watch(el)
+        menuTarget = ElementProbe(el, inherited: false)
+        if available { CFRunLoopRunInMode(.defaultMode, 0.020, false) }
+        latestEvent = nil
+    }
+
+    init(_ pid: pid_t, sources: [AXUIElement]) {
+        let callback: AXObserverCallback = { _, _, notification, ctx in
+            guard let ctx = ctx else { return }
+            let watcher = Unmanaged<ChangeWatcher>.fromOpaque(ctx).takeUnretainedValue()
+            let name = notification as String
+            if watcher.sampleCounts != nil {
+                watcher.sampleCounts?[name, default: 0] += 1
+            } else if !watcher.noisyNames.contains(name) {
+                watcher.latestEvent = ProcessInfo.processInfo.systemUptime
+            }
+        }
+        guard AXObserverCreate(pid, callback, &observer) == .success, let obs = observer else { return }
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        for el in sources { watch(el) }
+    }
+
+    func watch(_ el: AXUIElement) {
+        guard let observer = observer, sources.insert(el) else { return }
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        let names = ["AXCreated", "AXUIElementDestroyed", "AXValueChanged", "AXTitleChanged", "AXWindowCreated",
+                     "AXFocusedUIElementChanged", "AXMainWindowChanged", "AXSelectedTextChanged", "AXSelectedChildrenChanged",
+                     "AXRowCountChanged", "AXLayoutChanged"]
+        for name in names {
+            let key = name as CFString
+            let status = AXObserverAddNotification(observer, el, key, Unmanaged.passUnretained(self).toOpaque())
+            if status == .success { registrations.append((el, key)) }
+            if status == .cannotComplete || status == .invalidUIElement { break }
+        }
+    }
+
+    func prepare() {
+        if !registrations.isEmpty {
+            sampleCounts = [:]
+            CFRunLoopRunInMode(.defaultMode, 0.020, false)
+            noisyNames = Set((sampleCounts ?? [:]).filter { $0.value > 1 }.keys)
+            sampleCounts = nil
+        }
+        latestEvent = nil
+    }
+
+    func settle(_ ms: Int) {
+        guard ms > 0 else { return }
+        let budget = registrations.isEmpty ? min(100, ms) : ms
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        let end = clock() + Double(budget) / 1000
+        repeat {
+            let deadline = evidence ? min(end, (latestEvent ?? end) + 0.030) : end
+            let remaining = deadline - clock()
+            if remaining <= 0 || CancelSignal.requested != 0 { break }
+            if CFRunLoopRunInMode(.defaultMode, remaining, true) == .finished {
+                Thread.sleep(forTimeInterval: max(0, deadline - clock()))
+            }
+        } while true
+    }
+
+    func close(removeNotifications: Bool) {
+        guard let obs = observer else { return }
+        CFRunLoopRemoveSource(CFRunLoopGetCurrent(), AXObserverGetRunLoopSource(obs), .defaultMode)
+        for (el, name) in registrations where removeNotifications {
+            AXUIElementSetMessagingTimeout(el, 0.15)
+            if AXObserverRemoveNotification(obs, el, name) == .cannotComplete { break }
+        }
+        registrations.removeAll()
+        observer = nil
+    }
+}
+
+private func hitElement(_ app: AXUIElement, _ point: CGPoint) -> AXUIElement? {
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success, let el = hit else { return nil }
+    AXUIElementSetMessagingTimeout(el, 0.15)
+    return el
+}
+
+private struct ScrollProbe {
+    let axis: String, sign: Int, source: String, el: AXUIElement, before: Double
+
+    private static func read(_ el: AXUIElement, _ source: String, _ axis: String) -> Double? {
+        if source == "scrollbar" {
+            guard let v = (attr(el, "AXValue") as? NSNumber)?.doubleValue, (0...1).contains(v) else { return nil }
+            return v
+        }
+        guard let rect = frame(el), !rect.isEmpty else { return nil }
+        return axis == "y" ? rect.minY : rect.minX
+    }
+    var after: Double? { Self.read(el, source, axis) }
+
+    init?(hit: AXUIElement?, root: AXUIElement?, point: CGPoint, dy: Int, dx: Int) {
+        guard let searchRoot = hit ?? root else { return nil }
+        let axis = (dy != 0 || dx == 0) ? "y" : "x"
+        self.axis = axis; sign = (axis == "y" ? dy : dx).signum()
+        var node: AXUIElement? = hit, area: AXUIElement?, seen = AXSeen()
+        var anchor: AXUIElement?
+        for _ in 0..<64 {
+            guard let current = node, seen.insert(current) else { break }
+            AXUIElementSetMessagingTimeout(current, 0.15)
+            let role = str(current, "AXRole") ?? ""
+            if role == "AXScrollArea" { area = current; break }
+            if ["AXWindow","AXApplication"].contains(role) { break }
+            if role == "AXScrollBar" { anchor = nil }
+            else if anchor == nil, frame(current)?.isEmpty == false { anchor = current }
+            node = axElement(attr(current, "AXParent"))
+        }
+        if let area = area, let bar = axElement(attr(area, axis == "y" ? "AXVerticalScrollBar" : "AXHorizontalScrollBar")) {
+            AXUIElementSetMessagingTimeout(bar, 0.15)
+            if let v = Self.read(bar, "scrollbar", axis) { el = bar; source = "scrollbar"; before = v; return }
+        }
+        if anchor == nil {
+            let root = area ?? searchRoot
+            var bestDistance = CGFloat.infinity, visited = AXSeen(), count = 0
+            var pending = [root]
+            while let current = pending.popLast(), count < 48 {
+                guard visited.insert(current) else { continue }
+                count += 1
+                AXUIElementSetMessagingTimeout(current, 0.15)
+                let role = str(current, "AXRole") ?? ""
+                if role == "AXScrollBar" { continue }
+                if !CFEqual(current, root), !["AXScrollArea","AXWindow","AXApplication"].contains(role),
+                   let r = frame(current), !r.isEmpty, r.insetBy(dx: -24, dy: -24).contains(point) {
+                    let distance = hypot(r.midX - point.x, r.midY - point.y)
+                    if distance < bestDistance { bestDistance = distance; anchor = current }
+                }
+                var raw: CFArray?
+                if AXUIElementCopyAttributeValues(current, "AXChildren" as CFString, 0, 48 - count + 1, &raw) == .success {
+                    pending += (raw as? [AXUIElement] ?? []).reversed()
+                }
+            }
+        }
+        guard let a = anchor, let v = Self.read(a, "anchor", axis) else { return nil }
+        el = a; source = "anchor"; before = v
+    }
+}
+
+private func probeSensitiveContext(_ el: AXUIElement) -> Bool {
+    let previous = ScanClock.deadline, interrupted = ScanClock.interrupted
+    ScanClock.deadline = min(previous ?? .infinity, ProcessInfo.processInfo.systemUptime + 0.25)
+    ScanClock.interrupted = false
+    defer { ScanClock.deadline = previous; ScanClock.interrupted = interrupted }
+    return hasSensitiveContext(el) || ScanClock.expired || ScanClock.interrupted
+}
+
+private func selectedRange(_ el: AXUIElement) -> NSRange? {
+    var range = CFRange()
+    guard let v = attr(el, "AXSelectedTextRange"), CFGetTypeID(v) == AXValueGetTypeID(),
+          AXValueGetValue(v as! AXValue, .cfRange, &range), range.location >= 0, range.length >= 0,
+          range.location != NSNotFound, range.location <= Int.max - range.length else { return nil }
+    return NSRange(location: range.location, length: range.length)
+}
+
+private func secureCharCount(_ el: AXUIElement, subrole: String, selection: NSRange?) -> (count: Int, exact: Bool)? {
+    if let n = attr(el, "AXNumberOfCharacters") as? NSNumber, n.intValue >= 0 { return (n.intValue, true) }
+    if subrole == "AXSecureTextField", let s = str(el, "AXValue"), !s.isEmpty,
+       s.unicodeScalars.allSatisfy({ [0x2022, 0x25CF, 0x2219, 0x002A, 0xF79A].contains($0.value) }) {
+        return (s.utf16.count, true)
+    }
+    return selection.map { (NSMaxRange($0), false) }
+}
+
+private struct ElementProbe {
+    let el: AXUIElement, role: String, secret: Bool, gone: Bool
+    let value: String?, chars: Int?, charsExact: Bool, rect: CGRect?, selection: NSRange?, states: [String: Bool]
+
+    init(_ el: AXUIElement, inherited: Bool) {
+        self.el = el
+        AXUIElementSetMessagingTimeout(el, 0.15)
+        var rawRole: CFTypeRef?
+        gone = AXUIElementCopyAttributeValue(el, "AXRole" as CFString, &rawRole) == .invalidUIElement
+        role = rawRole as? String ?? ""
+        // Context includes secure ancestors, neighbouring labels and segmented OTP fields.
+        secret = inherited || role.isEmpty || probeSensitiveContext(el)
+        let raw = secret ? nil : attr(el, "AXValue")
+        value = raw as? String ?? (raw as? NSNumber)?.stringValue
+        selection = selectedRange(el)
+        let length = secret ? secureCharCount(el, subrole: str(el, "AXSubrole") ?? "", selection: selection) : nil
+        chars = length?.count
+        charsExact = length?.exact == true
+        rect = frame(el)
+        var flags: [String: Bool] = [:]
+        for k in ["AXEnabled","AXFocused","AXSelected","AXExpanded","AXChecked"] { flags[k] = attr(el, k) as? Bool }
+        if role == "AXMenuItem" { flags["AXChecked"] = str(el, "AXMenuItemMarkChar")?.isEmpty == false }
+        states = flags
+    }
+
+    func changed(from old: ElementProbe) -> Bool {
+        (gone && !old.role.isEmpty) || changedReading(old.value, value) || changedReading(old.chars, chars) ||
+            changedReading(old.rect, rect) || states.contains { changedReading(old.states[$0.key], $0.value) }
+    }
+}
+
+private func changedReading<T: Equatable>(_ a: T?, _ b: T?) -> Bool {
+    guard let a = a, let b = b else { return false }
+    return a != b
+}
+
+private struct Probe {
+    var target: ElementProbe?
+    let focus: ElementProbe?, focusKnown: Bool, pasteboard: Int
+    let titles: [CGWindowID: String], windows: [CGWindowID: String]
+    init(pid: pid_t, app: AXUIElement, el: AXUIElement?, secret: Bool) {
+        target = el.map { ElementProbe($0, inherited: secret) }
+        var rawFocus: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(app, "AXFocusedUIElement" as CFString, &rawFocus)
+        let focused = status == .success ? axElement(rawFocus) : nil
+        focusKnown = focused != nil || status == .noValue
+        if let focused = focused {
+            if let t = target, CFEqual(t.el, focused) { focus = t }
+            else { focus = ElementProbe(focused, inherited: false) }
+        } else { focus = nil }
+        pasteboard = NSPasteboard.general.changeCount
+        (titles, windows) = windowTitles(pid)
+    }
+}
+
+private func normalizedInput(_ text: String) -> String {
+    var s = text
+    for (from, to) in [("“", "\""), ("”", "\""), ("‘", "'"), ("’", "'"), ("—", "-"), ("–", "-")] {
+        s = s.replacingOccurrences(of: from, with: to)
+    }
+    while s.last == "\n" { s.removeLast() }
+    return s
+}
+
+private func typedValueMatches(old: String, current: String, text: String) -> Bool {
+    if text.isEmpty { return current == old }
+    guard current != old else { return false }
+    let needle = normalizedInput(text)
+    return needle.isEmpty ? current.contains(text) : normalizedInput(current).contains(needle)
+}
+
+private struct Verification {
+    var evidence: [String] = [], reason: String?, hint: String?
+    var json: JSON {
+        var result: JSON = ["status": reason == nil ? "verified" : "unverified", "evidence": evidence]
+        result["reason"] = reason; result["hint"] = hint
+        return result
+    }
+    mutating func valueMatch() { evidence.insert("value_match", at: 0) }
+    mutating func mismatch(_ actual: String?, secure: Bool, typed: Bool = false) {
+        reason = "text_mismatch"
+        if secure { hint = "输入后的字数与预期不符"; return }
+        let preview = actual.map { sensitive($0) ? "••••" : String(cleanText($0).prefix(40)) }
+        hint = "\(typed ? "输入" : "填值")后实际为「\(preview ?? "")」，可能被输入框回滚或过滤，建议改用 desktop_click + desktop_type"
+    }
+}
+
 final class DesktopService {
     private var snapshots: [Snapshot] = []
     // Distinct epochs keep an unqualified reference from binding to a new element after a restart.
@@ -1896,7 +2446,7 @@ final class DesktopService {
         let old = q["knownWindows"] as? [JSON]
         let known = Set(old?.compactMap { windowID($0["windowId"]) } ?? [])
         let allowedCheck = windowID(q["allowedWindowId"])
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let front = liveFrontmostPid()
         let frontID = rows.first { $0.pid == front && $0.layer == 0 }?.target.id
         var handles: [(AXUIElement, String)] = [], modals: [JSON] = [], windows: [JSON] = []
         var selected = Set<CGWindowID>()
@@ -2000,16 +2550,23 @@ final class DesktopService {
     func handle(_ q: JSON) throws -> JSON {
         let op = q["op"] as? String ?? "", session = q["session"] as? String ?? "cli"
         if op == "status" || op == "hello" { return engineStatus() }
+        let input = op == "input" ? try InputCommand(q) : nil
+        if ["act","input","menu"].contains(op) {
+            guard q["settleMs"] == nil || jsonInt(q["settleMs"]) != nil,
+                  ["diff","full","none"].contains(q["observe"] as? String ?? "diff")
+            else { throw ServiceError("INVALID_REQUEST", "请检查 settleMs 和 observe") }
+        }
         if let birth = q["expectedBirth"] as? String, let pid = q["expectedPid"] as? pid_t {
             try checkDesktopAccess()
             guard startTime(pid) == birth else { throw ServiceError("PROCESS_EXITED", "批处理目标进程已退出") }
         }
         if op == "winlist" {
             try requireUnlockedSession()
-            return ["windows": visibleWindows(titles: q["titles"] as? Bool != false, pid: q["pid"] as? pid_t, includePanels: q["includePanels"] as? Bool == true).map(\.json)]
+            return windowList(q)
         }
-        guard ["observe","act","menu","wait","batchStart","batchGuard"].contains(op) else { throw ServiceError("UNKNOWN_OP", "未知操作") }
+        guard ["observe","act","input","menu","wait","batchStart","batchGuard"].contains(op) else { throw ServiceError("UNKNOWN_OP", "未知操作") }
         try checkDesktopAccess()
+        if let input = input { return try postInput(input, q, DesktopTarget(q), session) }
         if op == "batchGuard" { return try batchGuard(q) }
         if op == "wait" { return try wait(q, session) }
         if op == "batchStart" {
@@ -2032,21 +2589,29 @@ final class DesktopService {
                 throw ServiceError("INVALID_REQUEST", "需要有效的应用 pid")
             }
             let target = q["windowId"] == nil && windowInfosOf(pid).isEmpty ? nil : try DesktopTarget(q)
-            let before = q["observe"] as? String == "none" ? [:] : windowTitles(pid)
-            let previous = target.flatMap { baseline(q, $0, session) }
             let app = target?.app ?? AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 1.5)
-            try menu(q, app, window: target?.root)
-            if let t = target { return receipt(q, t, session, before: before, previous: previous) }
-            usleep(100_000)
-            if startTime(pid) == birth, let t = try? DesktopTarget(q) {
-                return receipt(q, t, session, before: before, previous: nil)
+            return try runAction(q, target, pid: pid, birth: birth, app: app, session: session) { watcher in
+                try self.menu(q, app, pid: pid, window: target?.root, watcher: watcher)
             }
-            return ["text": "已执行", "windowChanges": []]
         }
-        if op == "observe" { return try observe(q, DesktopTarget(q), session, explicit: true) }
+        if op == "observe" {
+            var request = q
+            if q["rootRef"] != nil || q["snapshotId"] != nil {
+                guard let ref = q["rootRef"] as? String, ref.range(of: #"^r[0-9]+\z"#, options: .regularExpression) != nil,
+                      q["since"] == nil, q["scope"] == nil || q["scope"] as? String == "window",
+                      q["snapshotId"] == nil || q["snapshotId"] is String else {
+                    throw ServiceError("INVALID_REQUEST", "rootRef 需要窗口范围，不能与 since 并用；snapshotId 需要 rootRef")
+                }
+                if q["windowId"] == nil, let owner = snapshots.last(where: { s in
+                    s.session == session && Int(s.pid) == jsonInt(q["pid"]) &&
+                        (q["snapshotId"] == nil || s.id == q["snapshotId"] as? String) && s.containers.contains { $0.ref == ref }
+                }) { request["windowId"] = Int(owner.target.id) }
+            }
+            return try observe(q, DesktopTarget(request, stale: q["rootRef"] != nil), session, explicit: true)
+        }
         let byReference = q["ref"] != nil || q["index"] != nil
         let snapshot = actionSnapshot(q, session)
+        try rejectContainerAction(q["ref"], snapshot)
         var request = q
         if byReference, request["windowId"] == nil, let s = snapshot { request["windowId"] = Int(s.target.id) }
         return try act(q, DesktopTarget(request, stale: byReference), session, snapshot: snapshot)
@@ -2074,26 +2639,41 @@ final class DesktopService {
         }
     }
 
-    private func observe(_ q: JSON, _ t: DesktopTarget, _ session: String, explicit: Bool, branch: AXBranch? = nil) throws -> JSON {
+    private func observe(_ q: JSON, _ t: DesktopTarget, _ session: String, explicit: Bool, branch: AXBranch? = nil, receiptBase: Snapshot? = nil) throws -> JSON {
         let mode = q["mode"] as? String ?? "ax", scope = q["scope"] as? String ?? "window"
         guard ["ax","marks"].contains(mode) else { throw ServiceError("INVALID_REQUEST", "mode 只支持 ax、marks") }
         let limit = min(200, max(1, q["limit"] as? Int ?? 60)), maxChars = min(16000, max(1, q["maxChars"] as? Int ?? 4000))
         let query = q["query"] as? String ?? ""
+        let scopeRoot = try t.scopeRoot(scope)
+        var local = branch.flatMap { b in scopeRoot.map { hasAncestor(b.el, $0) } == true ? b : nil }
+        if let ref = q["rootRef"] as? String {
+            let owner = snapshots.last { s in
+                s.session == session && s.pid == t.pid && s.target.id == t.window.id &&
+                    (q["snapshotId"] == nil || s.id == q["snapshotId"] as? String) && s.containers.contains { $0.ref == ref }
+            }
+            guard let s = owner, s.birth == t.birth, let full = scopeRoot, let c = s.containers.first(where: { $0.ref == ref }),
+                  verifiedMember(c.el, of: full), AXIdentity(c.el, inherited: c.inheritedSecret).signature == c.signature else {
+                throw ServiceError("STALE_REF", "容器已变化，请重新观察窗口")
+            }
+            local = AXBranch(c.el, parent: nil, path: c.path, inheritedSecret: c.inheritedSecret)
+        }
+        let localRoot = local?.el
         let same: (Snapshot) -> Bool = {
-            $0.session == session && $0.pid == t.pid && $0.birth == t.birth && $0.target.id == t.window.id && $0.scope == scope
+            $0.session == session && $0.pid == t.pid && $0.birth == t.birth && $0.target.id == t.window.id && $0.scope == scope &&
+                equalElements($0.localRoot, localRoot)
         }
         var distinct = Set<String>()
-        let history = snapshots.reversed().filter(same).flatMap(\.entries).filter { distinct.insert($0.ref).inserted }
+        let history = ((receiptBase?.entries ?? []) + snapshots.reversed().filter(same).flatMap(\.entries))
+            .filter { distinct.insert($0.ref).inserted }
         let since = q["since"] as? String
-        let base = snapshots.last { same($0) && $0.query == query && ($0.id == since || (since == "latest" && $0.observed)) }
+        let base = since != nil && receiptBase?.id == since && receiptBase.map(same) == true ? receiptBase :
+            snapshots.last { same($0) && $0.query == query && ($0.id == since || (since == "latest" && $0.observed)) }
         if since != nil && base == nil && since != "latest" { throw ServiceError("STALE_REF", "差异快照已失效或观察范围不同") }
         let finder = NSRunningApplication(processIdentifier: t.pid)?.bundleIdentifier == "com.apple.finder"
-        let scopeRoot = try t.scopeRoot(scope)
-        let local = branch.flatMap { b in scopeRoot.map { hasAncestor(b.el, $0) } == true ? b : nil }
         var scan = WindowScan(root: local?.el ?? scopeRoot, target: t.window, menu: scope == "menu", finder: finder, branch: local, includeCaptions: q["captions"] as? Bool == true)
         let masksComplete = scopeRoot != nil && scan.partial == nil
         var hint = "", source = "ax"
-        if mode == "ax", scope == "window", explicit, q["axOnly"] as? Bool != true, scan.sparse {
+        if mode == "ax", scope == "window", local == nil, explicit, q["axOnly"] as? Bool != true, scan.sparse {
             if !masksComplete {
                 hint = "无障碍扫描未完整完成，已跳过自动 OCR 以保护敏感字段。"
             } else if CGPreflightScreenCaptureAccess() {
@@ -2139,8 +2719,16 @@ final class DesktopService {
         }
         if diff.count > limit { diff = Array(diff.prefix(limit)); scan.partial = scan.partial ?? "limit" }
         if diff.joined(separator: "\n").count > maxChars { scan.partial = scan.partial ?? "maxChars" }
+        var containers: [ContainerCandidate] = []
+        if scope == "window", ["time","nodes","limit","maxChars"].contains(scan.partial ?? "") {
+            for omitted in filtered.dropFirst(entries.count) { ContainerCandidate.countUnread(1, from: omitted.parent) }
+            containers = Array(scan.containers.enumerated().filter { $0.element.unread > 0 }
+                .sorted { a, b in a.element.unread == b.element.unread ? a.offset > b.offset : a.element.unread > b.element.unread }
+                .prefix(6).map(\.element))
+            for c in containers { serial += 1; c.ref = "r\(serial)" }
+        }
         let snapshot = Snapshot(session: session, pid: t.pid, birth: t.birth, target: t.window, scope: scope, query: query,
-                                limit: limit, maxChars: maxChars, entries: entries, reason: scan.partial, source: source, observed: explicit, indexed: indexed, localRoot: local?.el)
+                                limit: limit, maxChars: maxChars, entries: entries, reason: scan.partial, source: source, observed: explicit, indexed: indexed, localRoot: localRoot, inheritedSecret: local?.inheritedSecret ?? false, containers: containers)
         if mode == "marks" {
             guard let out = q["out"] as? String else { throw ServiceError("INVALID_REQUEST", "marks 需要 PNG 输出路径") }
             let markMasks: [CGRect]
@@ -2164,15 +2752,21 @@ final class DesktopService {
         var header = "pid=\(t.pid) windowId=\(t.window.id) snapshotId=\(snapshot.id) source=\(source)"
         let title = t.title
         if !title.isEmpty {
-            header += " title=«\(sensitive(title) ? "••••" : cleanText(title))»"
+            header += " title=«\(redactedText(title))»"
         }
         if local != nil { header += " scope=local" }
+        if let ref = q["rootRef"] as? String { header += " rootRef=\(ref)" }
         if !t.others.isEmpty { header += " otherWindowIds=\(t.others)" }
         if let reason = scan.partial { header += " partial=\(reason)" }
         if !hint.isEmpty { header += "\n" + hint }
         var result: JSON = ["snapshotId": snapshot.id, "windowId": t.window.id, "otherWindowIds": t.others,
                             "source": source, "partial": scan.partial != nil, "refs": entries.map(\.ref),
                             "text": header + "\n" + body.joined(separator: "\n").prefix(maxChars)]
+        if !containers.isEmpty {
+            result["containerRefs"] = containers.map(\.ref)
+            let lines = containers.map { "[\($0.ref)] \($0.role) «\($0.name.prefix(60))» unread≈\($0.unread)" + ($0.path.isEmpty ? "" : " in " + $0.path.prefix(60)) }
+            result["text"] = (result["text"] as? String ?? "") + "\n可下钻容器（用 rootRef + snapshotId 局部观察）：\n" + lines.joined(separator: "\n")
+        }
         if q["demoMetrics"] as? Bool == true {
             let scale = NSScreen.screens.first { screen in
                 guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return false }
@@ -2216,12 +2810,49 @@ final class DesktopService {
         return result
     }
 
-    private func baseline(_ q: JSON, _ t: DesktopTarget, _ session: String) -> Snapshot? {
-        guard q["observe"] as? String != "none" else { return nil }
-        if let id = try? observe(["scope": "window"], t, session, explicit: false)["snapshotId"] as? String {
-            return snapshots.last { $0.id == id }
+    private func postInput(_ input: InputCommand, _ q: JSON, _ t: DesktopTarget, _ session: String) throws -> JSON {
+        let mismatch = ServiceError("WINDOW_MISMATCH", "键盘输入需要目标是应用的当前主窗口")
+        func checkMain(_ target: DesktopTarget) throws {
+            if q["windowId"] != nil {
+                guard let main = axElement(attr(target.app, "AXMainWindow")), equalElements(main, target.root) else { throw mismatch }
+            }
         }
-        return nil
+        let wasFront = liveFrontmostPid() == t.pid
+        var hit: AXUIElement?, scroll: (() -> ScrollProbe?)?
+        if case let .scroll(point, dy, dx) = input {
+            guard t.window.rect.contains(point) else { throw ServiceError("STALE_REF", "滚动坐标已超出目标窗口") }
+            hit = hitElement(t.app, point)
+            scroll = { ScrollProbe(hit: hit, root: t.root, point: point, dy: dy, dx: dx) }
+        } else {
+            try checkMain(t)
+            // Establish the recipient before the observer is armed. A setup notification
+            // must not confirm a subsequent key that the background app ignored.
+            makeMainWindow(pid: t.pid, target: t.root)
+        }
+        return try runAction(q, t, pid: t.pid, birth: t.birth, app: t.app, session: session, el: hit, scrollProbe: scroll, wasFront: wasFront) { _ in
+            let current = try DesktopTarget(["pid": Int(t.pid), "windowId": Int(t.window.id)])
+            switch input {
+            case let .scroll(point, dy, dx):
+                guard sameFrame(t.window.rect, current.window.rect), current.window.rect.contains(point) else {
+                    throw ServiceError("STALE_REF", "滚动坐标已超出原窗口")
+                }
+                if jsonBool(q["noCursor"]) != true {
+                    overlayPing("move \(Int(point.x)) \(Int(point.y))")
+                    overlayPing("scroll \(dy < 0 ? -1 : 1)")
+                }
+                try InputPoster.scroll(t.pid, point, dy: dy, dx: dx, window: current.window)
+            default:
+                try checkMain(current)
+                if case let .type(text) = input { try InputPoster.type(text, pid: t.pid) }
+                if case let .key(code, flags) = input { try InputPoster.key(code, flags: flags, pid: t.pid) }
+            }
+        }
+    }
+
+    private func rejectContainerAction(_ ref: Any?, _ snapshot: Snapshot?) throws {
+        if let ref = ref as? String, snapshot?.containers.contains(where: { $0.ref == ref }) == true {
+            throw ServiceError("INVALID_REQUEST", "容器 ref 仅用于 desktop_observe(rootRef) 下钻，不能直接操作或等待")
+        }
     }
 
     private func actionSnapshot(_ q: JSON, _ session: String) -> Snapshot? {
@@ -2230,7 +2861,7 @@ final class DesktopService {
         guard let ref = q["ref"] as? String else { return nil }
         return snapshots.last { s in
             s.session == session && Int(s.pid) == q["pid"] as? Int &&
-                (q["windowId"] == nil || Int(s.target.id) == q["windowId"] as? Int) && s.entries.contains { $0.ref == ref }
+                (q["windowId"] == nil || Int(s.target.id) == q["windowId"] as? Int) && (s.entries.contains { $0.ref == ref } || s.containers.contains { $0.ref == ref })
         }
     }
 
@@ -2239,12 +2870,9 @@ final class DesktopService {
         let stale = ServiceError("STALE_REF", "目标已变化，请重新 desktop_observe")
         guard ["diff", "full", "none"].contains(q["observe"] as? String ?? "diff"),
               !(q["index"] != nil && q["ref"] != nil) else { throw ServiceError("INVALID_REQUEST", "检查 observe 和引用参数") }
-        let before = q["observe"] as? String == "none" ? [:] : windowTitles(t.pid)
         let snapshotId = q["snapshotId"] as? String
-        var base = snapshot
-        var local: AXBranch?
         if q["ref"] != nil || q["index"] != nil || snapshotId != nil {
-            guard let s = base, snapshotId == nil || snapshotId == s.id, s.birth == t.birth, s.pid == t.pid,
+            guard let s = snapshot, snapshotId == nil || snapshotId == s.id, s.birth == t.birth, s.pid == t.pid,
                   s.target.id == t.window.id else { throw stale }
             let e: Entry?
             if let raw = q["index"] {
@@ -2259,32 +2887,40 @@ final class DesktopService {
                 guard let root = try? t.scopeRoot(s.scope), verifiedMember(el, of: root),
                       AXIdentity(el).signature == e.signature else { throw stale }
                 guard attr(el, "AXEnabled") as? Bool != false else { throw ServiceError("DISABLED", "元素已禁用") }
-                local = e.parent
-                try checkDesktopAccess()
-                guard startTime(t.pid) == t.birth else { throw stale }
-                try perform(action, el, t, q, root: root, signature: e.signature, secret: e.secret)
-            } else {
-                guard action == "press", !e.secret, let old = e.rect, sameFrame(s.target.rect, t.window.rect),
-                      let root = t.root else { throw stale }
+                return try runAction(q, t, pid: t.pid, birth: t.birth, app: t.app, session: session,
+                                     el: el, secret: e.secret, previous: s, branch: e.parent) { watcher in
+                    guard verifiedMember(el, of: root), AXIdentity(el).signature == e.signature else { throw stale }
+                    guard attr(el, "AXEnabled") as? Bool != false else { throw ServiceError("DISABLED", "元素已禁用") }
+                    if e.role == "AXMenuItem" || e.role == "AXMenuBarItem" || s.scope == "menu" {
+                        try guardMenuItem(el, app: t.app, pid: t.pid, allow: jsonBool(q["allowSystemShortcut"]) == true)
+                    }
+                    try self.perform(action, el, t, q, root: root, signature: e.signature, secret: e.secret, watcher: watcher)
+                }
+            }
+            guard action == "press", !e.secret, let old = e.rect, sameFrame(s.target.rect, t.window.rect),
+                  let root = t.root else { throw stale }
+            let oldCenter = CGPoint(x: old.midX, y: old.midY)
+            return try runAction(q, t, pid: t.pid, birth: t.birth, app: t.app, session: session, el: hitElement(t.app, oldCenter), previous: s) { _ in
                 let scan = WindowScan(root: root, target: t.window, menu: false, finder: false)
-                guard scan.partial == nil,
-                      let image = try? windowPixels(pid: t.pid, target: t.window),
+                guard scan.partial == nil, let image = try? windowPixels(pid: t.pid, target: t.window),
                       let rows = try? readOCR(image, t.window.rect, masks: scan.masks) else { throw stale }
                 let matches = rows.filter { !$0.secret && $0.signature == e.signature && $0.rect.map { sameFrame($0, old) } == true }
                 guard matches.count == 1, let r = matches[0].rect else { throw stale }
-                try click(CGPoint(x: r.midX, y: r.midY), t, q)
+                let point = CGPoint(x: r.midX, y: r.midY)
+                try self.click(point, t, q)
             }
-        } else {
-            guard action == "press", let x = q["x"] as? Double, let y = q["y"] as? Double else {
-                throw ServiceError("INVALID_REQUEST", "选择 ref、index 或 x/y")
-            }
-            base = baseline(q, t, session)
-            try click(CGPoint(x: x, y: y), t, q)
         }
-        return receipt(q, t, session, before: before, previous: base, branch: local)
+        guard action == "press", let x = q["x"] as? Double, let y = q["y"] as? Double,
+              jsonBool(q["x"]) == nil, jsonBool(q["y"]) == nil else {
+            throw ServiceError("INVALID_REQUEST", "选择 ref、index 或 x/y")
+        }
+        let point = CGPoint(x: x, y: y)
+        return try runAction(q, t, pid: t.pid, birth: t.birth, app: t.app, session: session, el: hitElement(t.app, point)) { _ in
+            try self.click(point, t, q)
+        }
     }
 
-    private func click(_ point: CGPoint, _ t: DesktopTarget, _ q: JSON) throws {
+    private func click(_ point: CGPoint, _ t: DesktopTarget, _ q: JSON, enabledRef: Bool = false) throws {
         try checkDesktopAccess()
         let global = q["global"] as? Bool == true
         guard let current = windowInfosOf(t.pid).first(where: { $0.id == t.window.id }), sameFrame(current.rect, t.window.rect),
@@ -2295,101 +2931,335 @@ final class DesktopService {
                 throw ServiceError("STALE_REF", "真实鼠标位置被其他窗口遮挡")
             }
         }
+        if !enabledRef, let hit = hitElement(t.app, point), t.root.map({ hasAncestor(hit, $0) }) == true,
+           attr(hit, "AXEnabled") as? Bool == false, let role = str(hit, "AXRole"),
+           !["AXStaticText", "AXWindow", "AXApplication", "AXScrollArea", "AXWebArea", "AXLayoutArea"].contains(role) {
+            var names: CFArray?
+            _ = AXUIElementCopyActionNames(hit, &names)
+            let actions = Set(names as? [String] ?? [])
+            if INTERACTIVE.contains(role) || !actions.isDisjoint(with: ["AXPress", "AXConfirm", "AXShowMenu", "AXIncrement", "AXDecrement"]) {
+                throw ServiceError("DISABLED", "坐标处控件已禁用")
+            }
+        }
         if q["noCursor"] as? Bool != true { overlayPing("move \(Int(point.x)) \(Int(point.y))"); overlayPing("click") }
         guard postClick(pid: t.pid, at: point, global: global, window: current) else { throw ServiceError("ACTION_FAILED", "点击投递失败") }
     }
 
-    private func perform(_ action: String, _ el: AXUIElement, _ t: DesktopTarget, _ q: JSON, root: AXUIElement, signature: String, secret: Bool) throws {
+    private func perform(_ action: String, _ el: AXUIElement, _ t: DesktopTarget, _ q: JSON, root: AXUIElement, signature: String, secret: Bool, watcher: ChangeWatcher) throws {
+        AXUIElementSetMessagingTimeout(el, 1.5)
         let verbs = ["press":"AXPress", "showMenu":"AXShowMenu", "increment":"AXIncrement", "decrement":"AXDecrement"]
         guard verbs[action] != nil || action == "focus" || action == "setValue" else { throw ServiceError("INVALID_REQUEST", "未知元素动作") }
         if action == "setValue", !(q["value"] is String) { throw ServiceError("INVALID_REQUEST", "填值需要 value") }
         var cap: CFArray?
         _ = AXUIElementCopyActionNames(el, &cap)
         if (cap as? [String])?.contains("AXScrollToVisible") == true { AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) }
-        if action == "setValue" { try fill(el, t, q["value"] as! String, secret: secret); return }
+        if action == "setValue" { try fill(el, t, q["value"] as! String, secret: secret, watcher: watcher); return }
         let result: AXError
         if action == "focus" { result = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) }
         else { result = AXUIElementPerformAction(el, verbs[action]! as CFString) }
         if result == .actionUnsupported, action == "press", q["axOnly"] as? Bool != true, let r = frame(el) {
             guard verifiedMember(el, of: root), AXIdentity(el).signature == signature else { throw ServiceError("STALE_REF","控件已变化") }
-            try click(CGPoint(x: r.midX, y: r.midY), t, q); return
+            try click(CGPoint(x: r.midX, y: r.midY), t, q, enabledRef: attr(el, "AXEnabled") as? Bool == true); return
         }
+        if result == .cannotComplete { watcher.actionTimedOut = true; return }
         guard result == .success else { throw ServiceError("ACTION_FAILED", "\(action) AXError \(result.rawValue)") }
         if q["noCursor"] as? Bool != true, let r = frame(el) { overlayPing("move \(Int(r.midX)) \(Int(r.midY))"); overlayPing("click") }
     }
 
-    private func fill(_ el: AXUIElement, _ t: DesktopTarget, _ value: String, secret: Bool) throws {
+    private func fill(_ el: AXUIElement, _ t: DesktopTarget, _ value: String, secret: Bool, watcher: ChangeWatcher) throws {
+        let protected = secret || hasSensitiveContext(el)
+        AXUIElementSetMessagingTimeout(el, 1.5)
         AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue)
-        if writable(el, "AXValue"), AXUIElementSetAttributeValue(el, "AXValue" as CFString, value as CFString) == .success {
-            if str(el, "AXValue") == value { return }
-            usleep(80_000)
-            if str(el, "AXValue") == value { return }
+        let write = writable(el, "AXValue") ? AXUIElementSetAttributeValue(el, "AXValue" as CFString, value as CFString) : .attributeUnsupported
+        if write == .cannotComplete { watcher.actionTimedOut = true; return }
+        let wrote = write == .success
+        if protected {
+            guard wrote else { throw ServiceError("VALUE_UNCONFIRMED", "无法确认安全填值") }
+            let length = secureCharCount(el, subrole: str(el, "AXSubrole") ?? "", selection: selectedRange(el))
+            if length?.count != value.utf16.count && length?.count != value.count { usleep(80_000) }
+            return
         }
-        // Replace only after proving the exact field is focused and its full value selected.
-        guard !secret, !AXIdentity(el).secret, let current = str(el, "AXValue"), let win = t.root, hasAncestor(el, win),
-              let focused = axElement(attr(t.app,"AXFocusedUIElement")), CFEqual(el,focused) else {
-            throw ServiceError("VALUE_UNCONFIRMED", "无法确认填值或焦点，请重新观察")
+        if wrote { usleep(80_000) }
+        // A controlled field can roll back a successful AX write. Never type unless
+        // the original field still owns focus and its whole current value is selected.
+        func unavailable(_ message: String) throws {
+            if !wrote { throw ServiceError("VALUE_UNCONFIRMED", message) }
         }
+        guard !hasSensitiveContext(el), let current = str(el, "AXValue") else { return try unavailable("无法确认原值") }
+        if wrote && current == value { return }
+        guard let win = t.root, hasAncestor(el, win),
+              let focused = axElement(attr(t.app, "AXFocusedUIElement")), CFEqual(el, focused) else {
+            return try unavailable("无法确认输入焦点")
+        }
+        AXUIElementSetMessagingTimeout(el, 1.5)
         var range = CFRange(location: 0, length: current.utf16.count)
         if !current.isEmpty {
             guard let selection = AXValueCreate(.cfRange, &range),
                   AXUIElementSetAttributeValue(el, "AXSelectedTextRange" as CFString, selection) == .success,
-                  let actual = attr(el, "AXSelectedTextRange"), CFEqual(selection, actual) else {
-                throw ServiceError("VALUE_UNCONFIRMED", "无法安全选中原值")
+                  selectedRange(el) == NSRange(location: 0, length: range.length) else {
+                return try unavailable("无法安全选中原值")
             }
         }
-        guard let stillFocused = axElement(attr(t.app,"AXFocusedUIElement")), CFEqual(el,stillFocused) else {
-            throw ServiceError("VALUE_UNCONFIRMED", "输入焦点已变化")
-        }
+        guard let stillFocused = axElement(attr(t.app, "AXFocusedUIElement")), CFEqual(el, stillFocused),
+              str(el, "AXValue") == current else { return try unavailable("输入目标已变化") }
+        guard startTime(t.pid) == t.birth else { throw ServiceError("PROCESS_EXITED", "目标进程已退出") }
         if value.isEmpty {
-            if !current.isEmpty {
-                for down in [true,false] {
-                    guard let event = CGEvent(keyboardEventSource: quietSource(), virtualKey: 51, keyDown: down) else {
-                        throw ServiceError("VALUE_UNCONFIRMED","无法投递删除键")
+            if !current.isEmpty { try InputPoster.key(51, flags: [], pid: t.pid) }
+        } else { try InputPoster.type(value, pid: t.pid) }
+    }
+
+    private func runAction(_ q: JSON, _ t: DesktopTarget?, pid: pid_t, birth: String, app: AXUIElement,
+                           session: String, el: AXUIElement? = nil, secret: Bool = false, previous: Snapshot? = nil,
+                           branch: AXBranch? = nil, scrollProbe: (() -> ScrollProbe?)? = nil, wasFront initialFront: Bool? = nil,
+                           post: (ChangeWatcher) throws -> Void) throws -> JSON {
+        let mode = q["observe"] as? String ?? (q["op"] as? String == "input" ? "none" : "diff")
+        let ms = max(0, min(1000, jsonInt(q["settleMs"]) ?? 300))
+        var read: JSON = ["scope": previous?.scope ?? "window"]
+        if let s = previous {
+            read["query"] = s.query; read["limit"] = s.limit; read["maxChars"] = s.maxChars
+        }
+        let local = mode == "diff" ? branch ?? previous?.localRoot.map { AXBranch($0, parent: nil, path: "", inheritedSecret: previous?.inheritedSecret ?? false) } : nil
+        var baseline: Snapshot?
+        if mode != "none", let t = t {
+            let result = try observe(read, t, session, explicit: false, branch: local, receiptBase: previous)
+            baseline = snapshots.last { $0.id == result["snapshotId"] as? String }
+        }
+        AXUIElementSetMessagingTimeout(app, 0.15)
+        let scroll = scrollProbe?()
+        var before = Probe(pid: pid, app: app, el: el, secret: secret)
+        let watcher = ChangeWatcher(pid, sources: [app, t?.root, el, before.focus?.el].compactMap { $0 })
+        var removeNotifications = true
+        defer { watcher.close(removeNotifications: removeNotifications) }
+        watcher.prepare()
+        try checkDesktopAccess()
+        guard startTime(pid) == birth else { throw ServiceError("PROCESS_EXITED", "目标进程已退出") }
+        let wasFront = initialFront ?? (liveFrontmostPid() == pid)
+        try post(watcher)
+        let clock = { ProcessInfo.processInfo.systemUptime }
+        let settleStart = clock()
+        let settleDeadline = settleStart + Double(ms) / 1000
+        watcher.settle(ms)
+        let window = t?.window.id
+        var result: JSON = [:], readText: [String] = [], hasDiff = false
+        if let window = window { result["windowId"] = window }
+
+        func finish(_ checked: Verification, isFront: Bool) -> JSON {
+            var verification = checked
+            if watcher.actionTimedOut, verification.reason != nil || verification.evidence.isEmpty {
+                verification.reason = "synthetic_input"
+                verification.hint = "应用响应超时，动作可能已执行，请先观察确认切勿重复"
+            }
+            let delivery = isFront ? "foreground" : "background", activated = !wasFront && isFront
+            result["verification"] = verification.json; result["delivery"] = delivery; result["activated"] = activated
+            result["settledMs"] = max(0, Int(((clock() - settleStart) * 1000).rounded()))
+            let verdict = verification.reason.map { "⚠ unverified(\($0))" } ?? "✓ verified(\(verification.evidence.joined(separator: ",")))"
+            var lines = ["已执行 \(verdict) · \(delivery)" + (activated ? " (activated)" : "")]
+            if let hint = verification.hint { lines.append("提示：" + hint) }
+            if q["op"] as? String != "input" { lines += readText }
+            result["text"] = lines.joined(separator: "\n")
+            return result
+        }
+
+        func interruptedReadback() throws -> JSON? {
+            let nowBirth = startTime(pid)
+            guard nowBirth == nil || nowBirth == birth else {
+                removeNotifications = false
+                throw ServiceError("PROCESS_EXITED", "目标进程已变化")
+            }
+            do { try checkDesktopAccess() } catch {
+                removeNotifications = false
+                result["readError"] = (error as? ServiceError)?.code ?? "READ_FAILED"
+                readText.append("回读不可用：\(error)")
+            }
+            if nowBirth == nil {
+                removeNotifications = false
+                let changes = before.windows.keys.sorted().map { "[-] windowId=\($0)" }
+                result["windowChanges"] = changes
+                readText += changes
+                let textAction = q["kind"] as? String == "type" || q["action"] as? String == "setValue"
+                return finish(Verification(evidence: ["window"], reason: textAction ? "synthetic_input" : nil), isFront: false)
+            }
+            if !removeNotifications {
+                return finish(Verification(reason: "synthetic_input"), isFront: wasFront)
+            }
+            return nil
+        }
+
+        if let receipt = try interruptedReadback() { return receipt }
+        let isFront = liveFrontmostPid() == pid
+        if let item = watcher.menuTarget { before.target = item }
+        let after = Probe(pid: pid, app: app, el: before.target?.el, secret: secret || before.target?.secret == true)
+        var typedTarget: ElementProbe?
+        if q["kind"] as? String == "type", let old = before.focus, textInputRoles.contains(old.role) {
+            typedTarget = equalElements(old.el, after.focus?.el) ? after.focus : ElementProbe(old.el, inherited: old.secret)
+            let text = q["text"] as? String ?? ""
+            while !old.secret, typedTarget?.secret == false, let prior = old.value, let actual = typedTarget?.value,
+                  !typedValueMatches(old: prior, current: actual, text: text),
+                  clock() < settleDeadline, CancelSignal.requested == 0 {
+                CFRunLoopRunInMode(.defaultMode, min(0.015, max(0, settleDeadline - clock())), false)
+                if let receipt = try interruptedReadback() { return receipt }
+                typedTarget = ElementProbe(old.el, inherited: old.secret)
+            }
+        }
+        let scrollAfter = scroll?.after
+        if mode != "none" {
+            do {
+                var request: JSON = ["pid": Int(pid)]
+                if let id = window { request["windowId"] = Int(id) }
+                let refreshed = try DesktopTarget(request)
+                guard refreshed.birth == birth else { throw ServiceError("STALE_REF", "进程已退出") }
+                if mode == "diff" { read["since"] = baseline?.id }
+                result = try observe(read, refreshed, session, explicit: false, branch: local, receiptBase: baseline)
+                if let old = baseline, let new = snapshots.last, old.id != new.id {
+                    if mode == "diff", let diff = result["diff"] as? String {
+                        hasDiff = diff.split(separator: "\n").contains { $0.hasPrefix("[+] ") || $0.hasPrefix("[~] ") || $0.hasPrefix("[-] ") }
+                    } else {
+                        let oldLines = Dictionary(uniqueKeysWithValues: old.entries.map { ($0.ref, $0.line) })
+                        let newRefs = Set(new.entries.map(\.ref))
+                        hasDiff = new.entries.contains { e in oldLines[e.ref].map { $0 != e.line } ?? (old.reason == nil) } ||
+                            (new.reason == nil && old.entries.contains { !newRefs.contains($0.ref) })
                     }
-                    event.postToPid(t.pid)
+                }
+                if let text = result["text"] as? String { readText.append(text) }
+            } catch {
+                result["readError"] = (error as? ServiceError)?.code ?? "READ_FAILED"
+                readText.append("回读不可用：\(error)")
+            }
+            let old = before.windows, new = after.windows
+            var changes = new.keys.sorted().compactMap { id -> String? in
+                guard old[id] != new[id] else { return nil }
+                return (old[id] == nil ? "[+] " : "[~] ") + "windowId=\(id) \(after.titles[id] ?? "")"
+            }
+            changes += old.keys.filter { new[$0] == nil }.sorted().map { "[-] windowId=\($0)" }
+            result["windowChanges"] = changes
+            readText.append(changes.isEmpty ? "窗口没变化" : changes.joined(separator: "\n"))
+        }
+        let partial = result["partial"] as? Bool == true || baseline?.reason != nil
+        if let receipt = try interruptedReadback() { return receipt }
+        let (verification, scrollReceipt) = verify(q, before, after, typedTarget: typedTarget, event: watcher.evidence,
+                                                  observing: watcher.available, hasDiff: hasDiff, partial: partial,
+                                                  root: t?.root, isFront: isFront, scroll: scroll, scrollAfter: scrollAfter)
+        result["scroll"] = scrollReceipt
+        return finish(verification, isFront: isFront)
+    }
+
+    private func verify(_ q: JSON, _ before: Probe, _ after: Probe, typedTarget: ElementProbe?, event: Bool, observing: Bool, hasDiff: Bool, partial: Bool,
+                        root: AXUIElement?, isFront: Bool, scroll: ScrollProbe?, scrollAfter: Double?) -> (Verification, JSON?) {
+        var scrollReceipt: JSON?
+        let op = q["op"] as? String
+        let kind = op == "input" ? q["kind"] as? String ?? "" : (op == "menu" ? "menu" : q["action"] as? String ?? "press")
+        var verification = Verification()
+        if hasDiff { verification.evidence.append("ax_diff") }
+        if event { verification.evidence.append("ax_event") }
+        let sameFocus = before.focus != nil && equalElements(before.focus?.el, after.focus?.el)
+        let focusChanged = before.focusKnown && after.focusKnown && !equalElements(before.focus?.el, after.focus?.el)
+        let elementChanged = before.target.flatMap { old in after.target.map { $0.changed(from: old) } } == true
+        let focusValueChanged = sameFocus && (changedReading(before.focus?.value, after.focus?.value) ||
+            changedReading(before.focus?.chars, after.focus?.chars))
+        let selectionChanged = sameFocus && changedReading(before.focus?.selection, after.focus?.selection)
+        if elementChanged || (kind == "key" && (focusValueChanged || selectionChanged)) { verification.evidence.append("element_state") }
+        if focusChanged { verification.evidence.append("focus") }
+        if before.windows != after.windows { verification.evidence.append("window") }
+        if before.pasteboard != after.pasteboard { verification.evidence.append("pasteboard") }
+
+        switch kind {
+        case "setValue":
+            let expected = q["value"] as? String ?? ""
+            if before.target?.secret == true || after.target?.secret == true {
+                if let chars = after.target?.chars {
+                    if chars == expected.utf16.count || chars == expected.count { verification.valueMatch() }
+                    else if after.target?.charsExact == true || chars > max(expected.utf16.count, expected.count) {
+                        verification.mismatch(nil, secure: true)
+                    } else { verification.reason = "synthetic_input" }
+                } else { verification.reason = "synthetic_input" }
+            } else if let actual = after.target?.value {
+                if actual == expected { verification.valueMatch() }
+                else { verification.mismatch(actual, secure: false) }
+            } else { verification.reason = "synthetic_input" }
+        case "type":
+            let text = q["text"] as? String ?? ""
+            if let old = before.focus, textInputRoles.contains(old.role) {
+                // Read the original recipient even when typing moved focus to a different field.
+                let current = typedTarget
+                if old.secret || current?.secret == true {
+                    if let a = old.chars, let b = current?.chars {
+                        let retained = a - (old.selection?.length ?? 0)
+                        let bothExact = old.charsExact && current?.charsExact == true
+                        let exactMatch = b - text.utf16.count == retained || b - text.count == retained ||
+                            b - text.unicodeScalars.count == retained || (text.isEmpty && a == b)
+                        // Subtract the inserted length to compare without overflowing AX counts.
+                        if exactMatch || (!bothExact && !text.isEmpty && b > a) { verification.valueMatch() }
+                        else if bothExact && (b != a || event) {
+                            verification.mismatch(nil, secure: true)
+                        } else { verification.reason = event ? "synthetic_input" : "suspected_noop" }
+                    } else { verification.reason = "synthetic_input" }
+                } else if let a = old.value, let b = current?.value {
+                    if typedValueMatches(old: a, current: b, text: text) { verification.valueMatch() }
+                    else if b != a || event { verification.mismatch(b, secure: false, typed: true) }
+                    else { verification.reason = "suspected_noop" }
+                } else if !event && !focusChanged && before.windows == after.windows && before.pasteboard == after.pasteboard {
+                    verification.reason = "synthetic_input"
+                }
+            } else if !event && !focusChanged && before.windows == after.windows && before.pasteboard == after.pasteboard {
+                verification.reason = "synthetic_input"
+            }
+        case "key":
+            if !focusChanged && !focusValueChanged && !selectionChanged && before.windows == after.windows &&
+                before.pasteboard == after.pasteboard && !event {
+                verification.reason = "suspected_noop"
+                if !isFront, (q["flags"] as? [String])?.contains("cmd") == true {
+                    verification.hint = "后台应用通常不响应带 cmd 的系统快捷键，建议改用 desktop_menu"
                 }
             }
-        } else { guard postText(pid: t.pid, value) else { throw ServiceError("VALUE_UNCONFIRMED","无法投递输入") } }
-        usleep(80_000)
-        guard str(el,"AXValue") == value else { throw ServiceError("VALUE_UNCONFIRMED","应用未确认新值，请重新观察") }
-    }
-
-    private func receipt(_ q: JSON, _ t: DesktopTarget, _ session: String, before: [CGWindowID: String], previous: Snapshot?, branch: AXBranch? = nil) -> JSON {
-        let mode = q["observe"] as? String ?? "diff"
-        if mode == "none" { return ["text": "已执行", "windowId": t.window.id] }
-        usleep(100_000)
-        let after = windowTitles(t.pid)
-        var changes = after.keys.sorted().compactMap { id -> String? in
-            guard before[id] != after[id] else { return nil }
-            return before[id] == nil ? "[+] windowId=\(id) \(after[id] ?? "")" : "[~] windowId=\(id) \(after[id] ?? "")"
-        }
-        changes += before.keys.filter { after[$0] == nil }.sorted().map { "[-] windowId=\($0)" }
-        var result: JSON = [:]
-        do {
-            try checkDesktopAccess()
-            let refreshed = try DesktopTarget(["pid": Int(t.pid), "windowId": Int(t.window.id)])
-            guard refreshed.birth == t.birth else { throw ServiceError("STALE_REF","进程已退出") }
-            var read: JSON = ["scope": "window"]
-            if let s = previous, s.pid == t.pid, s.target.id == t.window.id {
-                read["scope"] = s.scope; read["query"] = s.query; read["limit"] = s.limit; read["maxChars"] = s.maxChars
-                if mode == "diff" { read["since"] = s.id }
+        case "scroll":
+            if let p = scroll, let end = scrollAfter {
+                let isBar = p.source == "scrollbar"
+                let delta = (end - p.before) * (isBar ? 1 : -1)
+                let edge = isBar ? (end <= 0.005 ? "start" : (end >= 0.995 ? "end" : nil)) : nil
+                var reading: JSON = ["axis": p.axis, "before": p.before, "after": end, "source": p.source]
+                let outward = isBar && ((p.sign < 0 && p.before <= 0.01) || (p.sign > 0 && p.before >= 0.99))
+                let bounce = outward && abs(delta) <= 0.01 && (delta * Double(p.sign) <= 0 || abs(delta) < 0.001)
+                reading["atEdge"] = bounce ? (p.sign < 0 ? "start" : "end") : edge
+                scrollReceipt = reading
+                if bounce { verification.reason = "scroll_no_movement" }
+                else if abs(delta) >= (isBar ? 0.001 : 1.0), p.sign != 0 {
+                    if delta * Double(p.sign) > 0 { verification.evidence.insert("scroll_position", at: 0) }
+                    else { verification.reason = "scroll_direction_mismatch"; verification.hint = "滚动方向与预期相反" }
+                } else {
+                    verification.reason = (p.sign > 0 && edge == "end") || (p.sign < 0 && edge == "start") ? "scroll_no_movement" : "suspected_noop"
+                }
+            } else if !event { verification.reason = "synthetic_input" }
+        default:
+            if verification.evidence.isEmpty {
+                if !observing { verification.reason = "synthetic_input" }
+                else if partial { verification.reason = "read_partial" }
+                else {
+                    verification.reason = "suspected_noop"
+                    var hint = ["请确认目标控件和当前窗口"]
+                    if let r = [after.target?.rect, before.target?.rect].compactMap({ $0 }).first(where: { !$0.isEmpty }) {
+                        hint.append("控件中心 @(\(Int(r.midX)), \(Int(r.midY)))")
+                    }
+                    if let root = root, (attr(root, "AXSheets") as? [AXUIElement])?.isEmpty == false {
+                        hint.append("窗口当前有表单/对话框（AXSheet）遮挡")
+                    }
+                    verification.hint = hint.joined(separator: "，")
+                }
             }
-            result = try observe(read, refreshed, session, explicit: false, branch: mode == "diff" ? branch : nil)
-        } catch {
-            result["readError"] = (error as? ServiceError)?.code ?? "READ_FAILED"
-            result["text"] = "回读不可用：\(error)"
         }
-        result["windowChanges"] = changes
-        result["text"] = "已执行\n" + (result["text"] as? String ?? "") + "\n" + (changes.isEmpty ? "窗口没变化" : changes.joined(separator: "\n"))
-        return result
+        return (verification, scrollReceipt)
     }
 
-    private func menu(_ q: JSON, _ app: AXUIElement, window: AXUIElement?) throws {
+    private func menu(_ q: JSON, _ app: AXUIElement, pid: pid_t, window: AXUIElement?, watcher: ChangeWatcher) throws {
         let parts = (q["path"] as? [String]) ?? (q["path"] as? String)?.components(separatedBy: ">") ?? []
         func normalized(_ s: String) -> String { s.replacingOccurrences(of: "…", with: "...").components(separatedBy: .whitespacesAndNewlines).joined().lowercased() }
-        guard parts.count >= 2, parts.count <= 12, parts.allSatisfy({ !normalized($0).isEmpty }),
-              var current = axElement(attr(app,"AXMenuBar")) else { throw ServiceError("MENU_UNAVAILABLE","需要应用菜单栏及完整菜单路径") }
+        guard let first = parts.first.map(normalized), parts.count >= 2, parts.count <= 12, parts.allSatisfy({ !normalized($0).isEmpty })
+        else { throw ServiceError("MENU_UNAVAILABLE","需要完整菜单路径") }
+        let guarded = jsonBool(q["allowSystemShortcut"]) != true
+        let blocked = ServiceError("SYSTEM_SHORTCUT_BLOCKED", "默认拦截 Apple 菜单，如需执行请显式传入 allowSystemShortcut=true")
+        AXUIElementSetMessagingTimeout(app, 1.5)
+        if guarded && ["apple","\u{f8ff}"].contains(first) { throw blocked }
+        guard var current = axElement(attr(app, "AXMenuBar")) else { throw ServiceError("MENU_UNAVAILABLE", "无法读取应用菜单栏") }
+        if guarded, let apple = children(current).first, normalized(str(apple, "AXTitle") ?? "") == first { throw blocked }
         if q["windowId"] != nil {
             guard let main = axElement(attr(app, "AXMainWindow")), let win = window, CFEqual(main,win) else {
                 throw ServiceError("WINDOW_MISMATCH","应用菜单作用于主窗口，请选择该应用的主窗口")
@@ -2418,10 +3288,15 @@ final class DesktopService {
                     usleep(80_000); found = matches()
                 }
             }
-            guard found.count == 1, attr(found[0], "AXEnabled") as? Bool != false else { throw ServiceError("MENU_UNAVAILABLE","菜单项不存在、重名或不可用：\(part)") }
+            guard found.count == 1, attr(found[0], "AXEnabled") as? Bool != false else { throw ServiceError("MENU_UNAVAILABLE","菜单项不存在、重名或不可用") }
             current = found[0]
         }
-        guard AXUIElementPerformAction(current,"AXPress" as CFString) == .success else { throw ServiceError("ACTION_FAILED","菜单项未执行") }
+        watcher.armMenuItem(current)
+        try guardMenuItem(current, app: app, pid: pid, allow: !guarded)
+        AXUIElementSetMessagingTimeout(current, 3.0)
+        let result = AXUIElementPerformAction(current, "AXPress" as CFString)
+        if result == .cannotComplete { watcher.actionTimedOut = true; opened.removeAll(); return }
+        guard result == .success else { throw ServiceError("ACTION_FAILED","菜单项未执行") }
         opened.removeAll()
     }
 }
@@ -2457,7 +3332,7 @@ private enum WaitCondition {
         guard let value = q[key] as? String, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw invalid }
         switch key {
         case "ref":
-            guard value.range(of: #"^r[0-9]+$"#, options: .regularExpression) != nil,
+            guard value.range(of: #"\Ar[0-9]+\z"#, options: .regularExpression) != nil,
                   let state = q["state"] as? JSON, !state.isEmpty,
                   state.allSatisfy({ key, v in
                       key == "value" ? (v is String || v is NSNumber) :
@@ -2486,6 +3361,7 @@ extension DesktopService {
         guard let birth = startTime(pid) else { throw exited }
         let gone = jsonBool(q["gone"]) ?? false
         let snapshot = actionSnapshot(q, session)
+        try rejectContainerAction(q["ref"], snapshot)
         let requestedID = jsonInt(q["windowId"]).flatMap(CGWindowID.init(exactly:))
         if let id = requestedID, let owner = onscreenWindowRecord(id)?.pid, owner != pid {
             throw ServiceError("WINDOW_MISMATCH", "窗口不属于目标进程")

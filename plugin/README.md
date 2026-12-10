@@ -8,6 +8,10 @@ Accessibility-first Mac desktop control for DeepSeek Harness. The 16 desktop too
 
 [使用说明与工具列表](https://github.com/OrderG-X/dsh-mac-computer-use)
 
+## 2.2.0
+
+常驻输入与事件驱动动作验真（返回 `verification`、`delivery`、`activated` 与滚动位回执）；默认拦截 `⌘Q`、`⌥⌘⎋`、`⌘H`/`⌥⌘H`、Finder `⇧⌘⌫` 及 Apple 菜单等系统危险操作（`allowSystemShortcut: true` 覆盖）；`desktop_batch` 遇到点击疑似无效、填字回滚或滚动反向时立即停步；`desktop_observe` 截断时支持 `rootRef` 容器下钻，`desktop_windows` 支持 `includeHidden: true` 查看最小化/隐藏窗口。
+
 ## 2.1.0
 
 用 `desktop_wait` 等待 AX 文字、标题、新窗口或控件状态。用 `desktop_batch` 连续执行 1–12 步，提交前统一校验，默认只在最后返回一次差异。设置页面板的 `demo` 接口实测计算器的纯文字操作耗时和 AX 条目数；已打开的计算器只读，截图数为零。

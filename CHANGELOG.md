@@ -2,6 +2,13 @@
 
 本文件汇总 `dsh-mac-computer-use` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mac-computer-use/releases)。
 
+## 2.2.0
+
+- **常驻输入与动作验真（`input-v1`、`verify-v1`）**：`desktop_type`、`desktop_key`、`desktop_scroll` 迁入常驻 `serve`（缺特性自动回退命令行），6 个动作工具统一返回结构化 `verification`、`delivery`（`background`/`foreground`）、`activated` 和滚动位回执（`scroll`），以 AXObserver 事件沉降替换固定等待，敏感密码框通过字符数安全验真且零明文泄漏。
+- **系统快捷键与菜单护栏**：默认拦截退出（`⌘Q` 及其组合）、强制退出（`⌥⌘⎋`）、隐藏应用（`⌘H`/`⌥⌘H`）、Finder 清倒废纸篓（`⇧⌘⌫`）、Apple 菜单（含 `scope: "menu"` 引用点击与等价快捷键菜单项），统一返回 `SYSTEM_SHORTCUT_BLOCKED`；显式传入 `allowSystemShortcut: true` 才放行，`⌘W`/`⌘M`/常规编辑键不受影响。
+- **批处理强失效停步**：`desktop_batch` 遇到点击疑似无效（`suspected_noop`）、输入/填值回滚不符（`text_mismatch`）或滚动反向（`scroll_direction_mismatch`）时立刻停步并附排查提示；保留 100ms 模态观察窗，拦截延迟弹窗。
+- **截断容器下钻与离屏窗口识别（`drill-v1`、`winstate-v1`）**：`desktop_observe` 触发 `partial` 时额外列出最多 6 个未读大容器，支持 `rootRef` + `snapshotId` 局部下钻且不污染整窗 `diff`；`desktop_windows` 支持 `includeHidden: true` 列出最小化/隐藏窗口与其他桌面空间计数，操作最小化/隐藏/跨空间窗口精准报 `WINDOW_OFFSCREEN`，坐标点击命中禁用控件报 `DISABLED`。
+
 ## 2.1.0
 
 - 新增 `desktop_wait`。AX 通知可即时唤醒等待，不发通知的应用通过有界轮询复查。文字和状态条件遵守敏感字段脱敏。

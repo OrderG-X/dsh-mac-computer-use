@@ -7,11 +7,13 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import path from 'node:path'
 import { before, after, test } from 'node:test'
+import { setTimeout as delay } from 'node:timers/promises'
 import { engineClient } from '../plugin/engine-client.js'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const bin = path.join(root, 'plugin/bin/dsh-cu')
 const enabled = process.platform === 'darwin'
+const nativeUI = enabled && process.env.DSH_CU_NATIVE_UI === '1'
 let shimDir, deniedBin
 before(() => {
   if (enabled) {
@@ -24,7 +26,9 @@ after(() => { if (shimDir) fs.rmSync(shimDir, { recursive:true, force:true }) })
 
 test('packaged binary supports protocol 2, request errors, status, winlist and EOF', { skip: !enabled }, () => {
   assert.equal(execFileSync(bin, ['version'], { encoding: 'utf8' }).trim(), '2')
-  assert.deepEqual(execFileSync(bin, ['features'], { encoding: 'utf8' }).trim().split('\n'), ['window-shot','serve-v3','wait-v1','batch-v1'])
+  assert.deepEqual(execFileSync(bin, ['features'], { encoding: 'utf8' }).trim().split('\n'), [
+    'window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1',
+  ])
   for (const file of [bin,path.join(path.dirname(bin),'dsh-cursor-overlay')]) {
     assert.deepEqual(execFileSync('lipo',['-archs',file],{encoding:'utf8'}).trim().split(/\s+/).sort(),['arm64','x86_64'])
   }
@@ -86,6 +90,35 @@ case "test-wait-modal-guard":
     }
 case "test-keywords":
     for key in args.dropFirst() { print(sensitive(key)) }
+case "test-menu-guard":
+    let app = AXUIElementCreateApplication(4100)
+    for (label, target, allow) in [
+        ("apple", AXUIElementCreateApplication(4103), false),
+        ("apple-allow", AXUIElementCreateApplication(4103), true),
+        ("quit", AXUIElementCreateApplication(4106), false),
+        ("hide-others", AXUIElementCreateApplication(4107), false),
+        ("save", AXUIElementCreateApplication(4108), false),
+        ("vkey-quit", AXUIElementCreateApplication(4109), false),
+        ("glyph-force-quit", AXUIElementCreateApplication(4110), false),
+    ] {
+        do {
+            try guardMenuItem(target, app: app, pid: 4100, allow: allow)
+            print(label, "ALLOW")
+        } catch let e as ServiceError {
+            print(label, e.code)
+        } catch {
+            print(label, "ERR")
+        }
+    }
+case "test-secure-count":
+    let bullet = secureCharCount(AXUIElementCreateApplication(4201), subrole: "AXSecureTextField", selection: nil)
+    let plain = secureCharCount(AXUIElementCreateApplication(4202), subrole: "AXSecureTextField", selection: NSRange(location: 0, length: 4))
+    let secretNonSecure = secureCharCount(AXUIElementCreateApplication(4201), subrole: "", selection: NSRange(location: 0, length: 6))
+    let emptyVal = secureCharCount(AXUIElementCreateApplication(4203), subrole: "AXSecureTextField", selection: NSRange(location: 0, length: 5))
+    print(bullet?.count ?? -1, bullet?.exact ?? false)
+    print(plain?.count ?? -1, plain?.exact ?? false)
+    print(secretNonSecure?.count ?? -1, secretNonSecure?.exact ?? false)
+    print(emptyVal?.count ?? -1, emptyVal?.exact ?? false)
 `
   // Pure geometry/label fixtures have no live desktop dependencies.
   const pureTests = 'func runModelTest() -> Bool { switch cmd {\n' + extraCase + 'default: return false\n}; return true }\n'
@@ -95,14 +128,18 @@ import ApplicationServices
 func CGSessionCopyCurrentDictionary() -> CFDictionary? {
     if ProcessInfo.processInfo.environment["DSH_TEST_LOCKED"] == "1" { return ["CGSSessionScreenIsLocked":true] as CFDictionary }
     // A denied-only test exercises the permission gate independently of the host lock.
-    if ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] == "1" { return ["CGSSessionScreenIsLocked":false] as CFDictionary }
+    if ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] == "1" || ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" {
+        return ["CGSSessionScreenIsLocked":false] as CFDictionary
+    }
     return CoreGraphics.CGSessionCopyCurrentDictionary()
 }
 func AXIsProcessTrusted() -> Bool {
-    ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] != "1" && ApplicationServices.AXIsProcessTrusted()
+    if ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] == "1" { return false }
+    return ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" || ApplicationServices.AXIsProcessTrusted()
 }
 func CGPreflightScreenCaptureAccess() -> Bool { false }
 func CGWindowListCopyWindowInfo(_ options: CGWindowListOption, _ id: CGWindowID) -> CFArray? {
+    if ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" { return [] as CFArray }
     if CommandLine.arguments.dropFirst().first == "test-window-titles" {
         let row: [String:Any] = [kCGWindowOwnerPID as String:pid_t(123),kCGWindowNumber as String:1234,
             kCGWindowLayer as String:0,kCGWindowOwnerName as String:"Fixture",kCGWindowName as String:"Private title",
@@ -169,6 +206,60 @@ func isProbe(_ el: AXUIElement) -> Bool {
 }
 func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ name: CFString, _ out: UnsafeMutablePointer<CFTypeRef?>) -> AXError {
     let testCmd = CommandLine.arguments.dropFirst().first
+    if ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" {
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        if let minimizedPid = ProcessInfo.processInfo.environment["DSH_TEST_MINIMIZED_PID"].flatMap(pid_t.init) {
+            if pid == minimizedPid && name as String == "AXWindows" {
+                out.pointee = [AXUIElementCreateApplication(2010)] as CFArray
+                return .success
+            }
+            if pid == 2010 && name as String == "AXMinimized" {
+                out.pointee = kCFBooleanTrue
+                return .success
+            }
+        }
+        return .attributeUnsupported
+    }
+    if testCmd == "test-menu-guard" {
+        var p: pid_t = 0
+        AXUIElementGetPid(el, &p)
+        let k = name as String
+        switch (p, k) {
+        case (4100, "AXMenuBar"): out.pointee = AXUIElementCreateApplication(4101); return .success
+        case (4101, "AXRole"): out.pointee = "AXMenuBar" as CFString; return .success
+        case (4101, "AXChildren"): out.pointee = [AXUIElementCreateApplication(4102), AXUIElementCreateApplication(4105)] as CFArray; return .success
+        case (4102, "AXRole"): out.pointee = "AXMenuBarItem" as CFString; return .success
+        case (4102, "AXParent"): out.pointee = AXUIElementCreateApplication(4101); return .success
+        case (4103, "AXRole"): out.pointee = "AXMenuItem" as CFString; return .success
+        case (4103, "AXParent"): out.pointee = AXUIElementCreateApplication(4102); return .success
+        case (4105, "AXRole"): out.pointee = "AXMenuBarItem" as CFString; return .success
+        case (4105, "AXParent"): out.pointee = AXUIElementCreateApplication(4101); return .success
+        case (4106, "AXRole"), (4107, "AXRole"), (4108, "AXRole"), (4109, "AXRole"), (4110, "AXRole"): out.pointee = "AXMenuItem" as CFString; return .success
+        case (4106, "AXParent"), (4107, "AXParent"), (4108, "AXParent"), (4109, "AXParent"), (4110, "AXParent"): out.pointee = AXUIElementCreateApplication(4105); return .success
+        case (4106, "AXMenuItemCmdChar"): out.pointee = "Q" as CFString; return .success
+        case (4106, "AXMenuItemCmdModifiers"): out.pointee = 0 as CFNumber; return .success
+        case (4107, "AXMenuItemCmdChar"): out.pointee = "H" as CFString; return .success
+        case (4107, "AXMenuItemCmdModifiers"): out.pointee = 2 as CFNumber; return .success
+        case (4108, "AXMenuItemCmdChar"): out.pointee = "S" as CFString; return .success
+        case (4108, "AXMenuItemCmdModifiers"): out.pointee = 0 as CFNumber; return .success
+        case (4109, "AXMenuItemCmdVirtualKey"): out.pointee = 12 as CFNumber; return .success
+        case (4109, "AXMenuItemCmdModifiers"): out.pointee = 0 as CFNumber; return .success
+        case (4110, "AXMenuItemCmdGlyph"): out.pointee = 27 as CFNumber; return .success
+        case (4110, "AXMenuItemCmdModifiers"): out.pointee = 2 as CFNumber; return .success
+        default: return .attributeUnsupported
+        }
+    }
+    if testCmd == "test-secure-count" {
+        var p: pid_t = 0
+        AXUIElementGetPid(el, &p)
+        let k = name as String
+        if k == "AXNumberOfCharacters" { return .attributeUnsupported }
+        if p == 4201 && k == "AXValue" { out.pointee = String(repeating: "\\u{F79A}", count: 10) as CFString; return .success }
+        if p == 4202 && k == "AXValue" { out.pointee = "plaintext!" as CFString; return .success }
+        if p == 4203 && k == "AXValue" { out.pointee = "" as CFString; return .success }
+        return .attributeUnsupported
+    }
     if testCmd == "test-field-metadata" {
         if name as String == "AXTitle" { out.pointee = "Profile name" as CFString; return .success }
         if name as String == "AXHelp" && CommandLine.arguments.last == "unreadable" { return .cannotComplete }
@@ -338,37 +429,195 @@ test('原生分类器遮住相邻静态值和整排短格，几何读取不全�
   }
 })
 
-test('real AppKit controls, stale identities, menu, sparse OCR and marks', { skip: !enabled || process.env.DSH_CU_NATIVE_UI !== '1', timeout: 120000 }, async () => {
+function serveReplies(executable, requests, env = process.env) {
+  const input = requests.map((request, id) => JSON.stringify({ ...request, id })).join('\n') + '\n'
+  return execFileSync(executable, ['serve'], { input, env, encoding: 'utf8', timeout: 5000 }).trim().split('\n').map(JSON.parse)
+}
+
+async function registerDesktop(dir, executable = bin) {
+  const config = path.join(dir, 'config.json')
+  fs.writeFileSync(config, JSON.stringify({ showCursor: false }))
+  const env = { DSH_CU_BIN: executable, DSH_CU_CONFIG: config,
+    DSH_CU_TRACE: path.join(dir, 'trace.log'), DSH_CU_OVERLAY_DIR: dir }
+  const previous = new Map(Object.keys(env).map(key => [key, process.env[key]]))
+  Object.assign(process.env, env)
+  const registered = new Map()
+  let dispose, attachmentAccess = 0
+  const close = () => {
+    try { dispose?.() }
+    finally {
+      for (const [key, value] of previous) {
+        if (value === undefined) delete process.env[key]
+        else process.env[key] = value
+      }
+    }
+  }
+  try {
+    const { apply } = await import('../plugin/index.js')
+    apply({ tools: { register: tool => registered.set(tool.name, tool) }, effect: fn => { dispose = fn() },
+      get: () => { attachmentAccess++; throw Error('text-only host') } })
+    const execute = (name, args, session) => registered.get('desktop_' + name).execute(args, session)
+    return { execute, registered, close, attachmentAccess: () => attachmentAccess }
+  } catch (error) {
+    close()
+    throw error
+  }
+}
+
+test('system shortcut guard agrees across the packaged CLI, JSONL service and Node tools', { skip: !enabled }, async () => {
+  // An impossible macOS pid ensures that even a guard regression cannot send an event.
+  const pid = 999999
+  const blocked = [[12, ['cmd']], [53, ['cmd', 'alt']], [4, ['cmd']], [4, ['cmd', 'alt']]]
+  const allowed = [[13, ['cmd']], [46, ['cmd']], [4, ['cmd', 'shift']]]
+  const apple = ['Apple > About This Mac', ['', '关于本机']]
+  const input = ([keycode, flags]) => ({ op: 'input', kind: 'key', pid, keycode, flags })
+  for (const [keycode, flags] of blocked) {
+    const args = ['key', String(pid), String(keycode), ...flags]
+    const result = spawnSync(bin, args, { encoding: 'utf8', timeout: 5000 })
+    assert.equal(result.status, 1, args.join(' '))
+    assert.match(result.stderr, /^SYSTEM_SHORTCUT_BLOCKED/, args.join(' '))
+    assert.equal(result.stdout, '')
+  }
+  const replies = serveReplies(bin, [...blocked, ...allowed].map(input))
+  assert.deepEqual(replies.slice(0, blocked.length).map(r => r.code), blocked.map(() => 'SYSTEM_SHORTCUT_BLOCKED'))
+  for (const reply of replies.slice(blocked.length)) {
+    assert.ok(['WINDOW_UNAVAILABLE', 'SESSION_LOCKED', 'AX_DENIED'].includes(reply.code), JSON.stringify(reply))
+  }
+  const noDesktop = { ...process.env, DSH_TEST_NO_DESKTOP: '1' }
+  const safeReplies = serveReplies(deniedBin, [
+    ...allowed.map(input), ...apple.map(path => ({ op: 'menu', pid: process.pid, path })),
+  ], noDesktop)
+  assert.deepEqual(safeReplies.map(r => r.code), [
+    ...allowed.map(() => 'WINDOW_UNAVAILABLE'), ...apple.map(() => 'SYSTEM_SHORTCUT_BLOCKED'),
+  ])
+  const plugin = await registerDesktop(shimDir)
+  try {
+    for (const [keycode, flags] of blocked) {
+      await assert.rejects(plugin.execute('key', { pid, keycode, flags }), /^Error: SYSTEM_SHORTCUT_BLOCKED/)
+    }
+    for (const path of apple) {
+      await assert.rejects(plugin.execute('menu', { pid, path }), /^Error: SYSTEM_SHORTCUT_BLOCKED/)
+    }
+  } finally { plugin.close() }
+})
+
+test('restricted service rejects minimized targets before dispatch and unsafe keys before AX access', { skip: !enabled }, () => {
+  const pid = process.pid
+  const replies = serveReplies(deniedBin, [
+    { op: 'observe', pid },
+    { op: 'act', pid, x: 10, y: 10 },
+    { op: 'input', pid, kind: 'key', keycode: 13, flags: ['cmd'] },
+  ], { ...process.env, DSH_TEST_NO_DESKTOP: '1', DSH_TEST_MINIMIZED_PID: String(pid) })
+  assert.deepEqual(replies.map(r => r.code), Array(3).fill('WINDOW_OFFSCREEN'))
+  const locked = serveReplies(deniedBin, [
+    { op: 'input', pid: 999999, kind: 'key', keycode: 12, flags: ['cmd'] },
+    { op: 'input', pid: 999999, kind: 'key', keycode: 13, flags: ['cmd'] },
+  ], { ...process.env, DSH_TEST_LOCKED: '1', DSH_TEST_DENIED: '1' })
+  assert.deepEqual(locked.map(r => r.code), ['SYSTEM_SHORTCUT_BLOCKED', 'SESSION_LOCKED'])
+  assert.deepEqual(execFileSync(deniedBin, ['test-menu-guard'], { encoding: 'utf8' }).trim().split('\n'), [
+    'apple SYSTEM_SHORTCUT_BLOCKED',
+    'apple-allow ALLOW',
+    'quit SYSTEM_SHORTCUT_BLOCKED',
+    'hide-others SYSTEM_SHORTCUT_BLOCKED',
+    'save ALLOW',
+    'vkey-quit SYSTEM_SHORTCUT_BLOCKED',
+    'glyph-force-quit SYSTEM_SHORTCUT_BLOCKED',
+  ])
+  assert.deepEqual(execFileSync(deniedBin, ['test-secure-count'], { encoding: 'utf8' }).trim().split('\n'), [
+    '10 true',
+    '4 false',
+    '6 false',
+    '5 false',
+  ])
+})
+
+function startFixture(executable, args = []) {
+  const child = spawn(executable, args, { stdio: ['pipe', 'pipe', 'inherit'] })
+  const lines = createInterface({ input: child.stdout })
+  const seen = []
+  lines.on('line', line => seen.push(line))
+  let launchError
+  child.on('error', error => { launchError = error })
+  child.stdin.on('error', error => { launchError ??= error })
+  const closed = once(child, 'close')
+  closed.catch(() => {}) // A spawn error is also reported by readLine and close.
+  const exit = new AbortController()
+  closed.then(([code, signal]) => exit.abort(new Error(`Fixture ${child.pid} exited (${code ?? signal})`)), error => exit.abort(error))
+  async function readLine() {
+    const [line] = await once(lines, 'line', { signal: AbortSignal.any([AbortSignal.timeout(5000), exit.signal]) })
+    return line
+  }
+  async function command(cmd, expected) {
+    const next = readLine()
+    child.stdin.write(cmd + '\n')
+    const reply = await next
+    if (typeof expected === 'string') assert.equal(reply, expected)
+    else assert.match(reply, expected)
+    return reply
+  }
+  async function close() {
+    child.stdin.end()
+    const stop = signal => {
+      if (!child.pid || child.exitCode !== null || child.signalCode !== null) return
+      const ps = spawnSync('ps', ['-ww', '-p', String(child.pid), '-o', 'ppid=', '-o', 'command='], { encoding: 'utf8' })
+      const identity = ps.stdout?.trim().match(/^(\d+)\s+(.+)$/)
+      if (Number(identity?.[1]) === process.pid && identity[2] === [executable, ...args].join(' ')) child.kill(signal)
+    }
+    const terminate = setTimeout(stop, 1500, 'SIGTERM')
+    const force = setTimeout(stop, 3000, 'SIGKILL')
+    try {
+      const [code, signal] = await closed
+      assert.equal(code, 0, launchError?.message ?? `Fixture ${child.pid} exited with ${signal}`)
+    } finally {
+      clearTimeout(terminate)
+      clearTimeout(force)
+      lines.close()
+    }
+  }
+  return { child, seen, readLine, command, close }
+}
+
+async function waitFor(read, matches, message) {
+  const deadline = Date.now() + 3500
+  let result
+  do {
+    result = await read()
+    if (matches(result)) return result
+    await delay(30)
+  } while (Date.now() < deadline)
+  assert.fail(message + '\n' + JSON.stringify(result))
+}
+
+function element(text, title, role) {
+  const line = text.split('\n').find(line => line.includes(` ${role} «${title}»`))
+  const match = line?.match(/^\[(r\d+)\].* @(-?\d+),(-?\d+)/)
+  assert.ok(match, `Missing ${role} «${title}» with ref and coordinates\n${text}`)
+  return { ref: match[1], x: Number(match[2]), y: Number(match[3]), line }
+}
+
+function assertVerification(reply, status, reason) {
+  assert.equal(reply.verification?.status, status, JSON.stringify(reply))
+  assert.equal(reply.verification.reason, reason, JSON.stringify(reply))
+}
+
+test('real AppKit controls, stale identities, menu, sparse OCR and marks', { skip: !nativeUI, timeout: 120000 }, async () => {
   const dir = fs.mkdtempSync(path.join(root, '.native-'))
   const client = engineClient(() => ({ bin, key: bin }))
-  let child, exited, restricted, closePlugin
-  const saved = new Map()
+  let fixture, restricted, plugin
   try {
     const app = path.join(dir, 'fixture')
     execFileSync('swiftc', [path.join(root, 'tools/test-window.swift'), '-o', app])
-    child = spawn(app, [], { stdio: ['pipe','pipe','inherit'] })
-    exited = once(child, 'exit')
-    const lines = createInterface({ input: child.stdout })
-    const seen = []
-    lines.on('line', line => seen.push(line))
-    const [ready] = await once(lines, 'line')
+    fixture = startFixture(app)
+    const { child, seen, command: fixtureCommand } = fixture
+    const ready = await fixture.readLine()
+    assert.match(ready, /^ready \d+ \d+$/)
     const [, win, canvas] = ready.split(' ').map(Number)
     const pid = child.pid, session = { agent: { id: 'fixture' } }
     const ask = (op, args = {}) => client.request({ pid, windowId: win, noCursor: true, op, ...args }, session)
-    const waitPublished = async (...ids) => {
-      const deadline = Date.now() + 3000
-      while (Date.now() < deadline) {
-        const list = (await ask('winlist')).windows.filter(w => w.pid === pid).map(w => w.windowId)
-        if (ids.every(id => list.includes(id))) return
-        await new Promise(resolve => setTimeout(resolve, 30))
-      }
-    }
+    const waitPublished = (...ids) => waitFor(() => ask('winlist'),
+      list => ids.every(id => list.windows.some(w => w.pid === pid && w.windowId === id)),
+      `Fixture windows ${ids} were not published`)
     await waitPublished(win, canvas)
-    const fixtureCommand = async (cmd, ack) => {
-      const response = once(lines, 'line')
-      child.stdin.write(cmd+'\n')
-      assert.equal((await response)[0], ack)
-    }
     for (const [flags, code] of [[{DSH_TEST_LOCKED:'1',DSH_TEST_DENIED:'1'},'SESSION_LOCKED'],[{DSH_TEST_DENIED:'1'},'AX_DENIED']]) {
       const ops = ['observe','act','menu','wait','batchStart'].map((op,id) => JSON.stringify({op,id,pid,windowId:win,ref:'invalid'}))
       const replies = execFileSync(deniedBin, ['serve'], {env:{...process.env,...flags},encoding:'utf8',input:ops.join('\n')+'\n'}).trim().split('\n').map(JSON.parse)
@@ -404,8 +653,10 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const s = await ask('observe')
     assert.match(s.text,/Fixture probe/)
     assert.equal(s.text.match(/«Inset»/g)?.length,1)
-    const insetRef = s.text.match(/\[(r\d+)\] AXButton «Inset»/)[1]
-    await ask('act',{ref:insetRef,observe:'none'})
+    const inset = element(s.text, 'Inset', 'AXButton')
+    const noop = await ask('act', { ref: inset.ref, observe: 'none' })
+    assertVerification(noop, 'unverified', 'suspected_noop')
+    assert.ok(noop.verification.hint.includes(`@(${inset.x}, ${inset.y})`), noop.text)
     assert.ok(seen.includes('inset-press'))
     const cli = execFileSync(bin, ['observe', String(pid), '--text', '--window', String(win)], {encoding:'utf8'})
     assert.match(cli,/Fixture trigger/)
@@ -444,17 +695,9 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const wins = await ask('winlist')
     assert.ok(wins.windows.some(w => w.pid === pid && w.windowId === win))
     // Exercise the production registration/execute/render path against the same isolated window.
-    const cfg = path.join(dir, 'config.json')
-    fs.writeFileSync(cfg, JSON.stringify({showCursor:false}))
-    for (const [key,value] of Object.entries({DSH_CU_BIN:bin,DSH_CU_CONFIG:cfg,DSH_CU_TRACE:path.join(dir,'trace.log'),DSH_CU_OVERLAY_DIR:dir})) {
-      saved.set(key,process.env[key]); process.env[key] = value
-    }
-    const registered = new Map()
-    const { apply } = await import('../plugin/index.js')
-    let attachmentAccess = 0
-    apply({tools:{register: t => registered.set(t.name,t)},effect: fn => { closePlugin = fn() },
-      get: () => { attachmentAccess++; throw Error('text-only host') }})
-    const desktop = (name, args) => registered.get('desktop_'+name).execute(args,session)
+    plugin = await registerDesktop(dir)
+    const { registered } = plugin
+    const desktop = (name, args) => plugin.execute(name, args, session)
     const target = {pid,windowId:win}
     const observation = await desktop('observe',target)
     assert.deepEqual(registered.get('desktop_observe').output.render(target,observation),[{type:'text',text:observation.text}])
@@ -488,7 +731,7 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     await fixtureCommand('dismiss','dismissed')
     const batch = steps => desktop('batch',{...target,steps})
     const fillStep = {op:'fill',ref:named('Fixture field'),value:'Batch result'}
-    const checked = await batch([fillStep,{op:'click',ref:named('Inset')},{op:'wait',text:'Batch result'}])
+    const checked = await batch([fillStep,{op:'click',ref:named('Fixture toggle')},{op:'wait',text:'Batch result'}])
     assert.match(checked.text,/3\/3 ✓ wait/)
     assert.match(checked.text,/\[~\].*Batch result/)
     assert.equal(checked.text.match(/尾随观察/g)?.length,1)
@@ -499,9 +742,7 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const silentTitles = await ask('winlist',{titles:false})
     assert.ok(silentTitles.windows.length > 0 && silentTitles.windows.every(w=>w.title === ''))
 
-    const formAck = once(lines,'line')
-    child.stdin.write('privacy\n')
-    const form = Number((await formAck)[0].match(/^form (\d+)$/)[1])
+    const form = Number((await fixtureCommand('privacy', /^form \d+$/)).split(' ')[1])
     await waitPublished(form)
     const privateTarget = {pid,windowId:form}
     const secretChars = /[ξζλψ]|Pineapple-521/
@@ -524,7 +765,7 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const fields = formTool.text.split('\n').filter(l=>l.includes('AXTextField'))
     const rowA = fields[0].match(/^\[(r\d+)\]/)[1], rowB = fields[7].match(/^\[(r\d+)\]/)[1]
     const across = await desktop('batch',{...privateTarget,steps:[
-      {op:'click',ref:rowA,action:'focus',observe:'diff'}, {op:'fill',ref:rowB,value:'ψ'},
+      {op:'fill',ref:rowA,value:'ζ',observe:'diff'}, {op:'fill',ref:rowB,value:'ψ'},
     ]})
     assert.match(across.text,/2\/2 ✓ fill/,across.text)
     assert.doesNotMatch(across.text,secretChars)
@@ -552,7 +793,7 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const inputRef = observation.text.split('\n').find(l => l.includes('Fixture field')).match(/^\[(r\d+)\]/)[1]
     const result = await desktop('fill',{...target,ref:inputRef,value:'DSH plugin'})
     assert.match(result.text,/\[~\].*value=DSH plugin/)
-    assert.equal(attachmentAccess,0)
+    assert.equal(plugin.attachmentAccess(),0)
     const filled = await ask('act', { ref: field, action: 'setValue', value: 'Orchid-42' })
     assert.match(filled.text, /scope=local/)
     assert.match(filled.diff, /\[~\].*value=Orchid-42/)
@@ -616,14 +857,257 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     setTimeout(()=>child.stdin.end(),350)
     await assert.rejects(stoppedProcess,{code:'PROCESS_EXITED'})
   } finally {
-    closePlugin?.()
-    for (const [key,value] of saved) {
-      if (value === undefined) delete process.env[key]
-      else process.env[key] = value
+    try {
+      plugin?.close()
+      restricted?.close()
+      client.close()
+      await fixture?.close()
+    } finally { fs.rmSync(dir, { recursive: true, force: true }) }
+  }
+})
+
+function assertBatchStop(result, op, reason) {
+  assert.match(result.text, new RegExp(`^1/2 ⚠ ${op}.*\\(${reason}\\)`, 'm'), result.text)
+  assert.match(result.text, new RegExp(`^1/2 停止：VERIFICATION_FAILED：${reason}`, 'm'), result.text)
+  assert.doesNotMatch(result.text, /^2\/2 /m, result.text)
+}
+
+test('real AppKit v2.2 verification, drill-down and minimized windows', { skip: !nativeUI, timeout: 120000 }, async t => {
+  const dir = fs.mkdtempSync(path.join(root, '.native-v22-'))
+  const client = engineClient(() => ({ bin, key: bin }))
+  const session = { agent: { id: 'fixture-v22' } }
+  const request = (op, args) => client.request({ ...args, op, noCursor: true }, session)
+  let fixture, mini, plugin
+  try {
+    const app = path.join(dir, 'fixture')
+    execFileSync('swiftc', [path.join(root, 'tools/test-window.swift'), '-o', app])
+    fixture = startFixture(app)
+    const ready = await fixture.readLine()
+    assert.match(ready, /^ready \d+ \d+$/)
+    const pid = fixture.child.pid
+    const published = target => waitFor(() => request('winlist', { pid: target.pid }),
+      r => r.windows.some(w => w.windowId === target.windowId), `Window ${target.windowId} did not become visible`)
+    const open = async name => {
+      const ack = await fixture.command(name, new RegExp(`^${name} \\d+$`))
+      const target = { pid, windowId: Number(ack.split(' ')[1]) }
+      await published(target)
+      return target
     }
-    restricted?.close()
-    client.close()
-    if (child) { child.stdin.end(); await exited }
-    fs.rmSync(dir, { recursive: true, force: true })
+    plugin = await registerDesktop(dir)
+    const desktop = (name, args) => plugin.execute(name, args, session)
+
+    await t.test('packaged service blocks both Apple menu spellings for a live process', async () => {
+      for (const path of ['Apple > About This Mac', ['', '关于本机']]) {
+        await assert.rejects(request('menu', { pid, path, observe: 'none' }), { code: 'SYSTEM_SHORTCUT_BLOCKED' })
+      }
+    })
+
+    await t.test('batch stops on an Inset press with no UI change', async () => {
+      const target = { pid, windowId: Number(ready.split(' ')[1]) }
+      await published(target)
+      const before = await desktop('observe', target)
+      const inset = element(before.text, 'Inset', 'AXButton')
+      const trigger = element(before.text, 'Fixture trigger', 'AXButton')
+      const result = await desktop('batch', { ...target, steps: [
+        { op: 'click', ref: inset.ref }, { op: 'click', ref: trigger.ref },
+      ] })
+      assertBatchStop(result, 'click', 'suspected_noop')
+      assert.ok(result.text.includes(`@(${inset.x}, ${inset.y})`), result.text)
+      assert.equal(fixture.seen.filter(line => line === 'inset-press').length, 1)
+      assert.ok(!fixture.seen.includes('press'), 'The second click must never reach the fixture')
+    })
+    await fixture.command('hide', 'hidden')
+    const target = await open('verification')
+    const ask = (op, args) => request(op, { ...target, ...args })
+    const view = () => ask('observe', { axOnly: true, captions: true, maxChars: 8000 })
+    const ref = async (title, role) => element((await view()).text, title, role).ref
+    const fill = (ref, value, options) => ask('act', { ref, action: 'setValue', value, ...options })
+    const tally = async () => {
+      const observation = await view()
+      const line = element(observation.text, 'Counter tally', 'AXStaticText').line
+      assert.match(line, / in Group B\b/)
+      const match = line.match(/value=Counter tally (\d+)/)
+      assert.ok(match, line)
+      return Number(match[1])
+    }
+
+    await t.test('cross-group Counter clicks verify in the background with and without readback', async () => {
+      assert.equal(await tally(), 0)
+      for (const [index, observe] of ['diff', 'none'].entries()) {
+        const counter = element((await view()).text, 'Counter', 'AXButton')
+        assert.match(counter.line, / in Group A\b/)
+        const receipt = await ask('act', { ref: counter.ref, observe })
+        assert.equal(await tally(), index + 1, receipt.text)
+        assertVerification(receipt, 'verified')
+        assert.equal(receipt.delivery, 'background', receipt.text)
+        assert.equal(receipt.activated, false, receipt.text)
+        if (observe === 'none') assert.equal(receipt.snapshotId, undefined)
+      }
+    })
+
+    await t.test('disabled controls reject both a ref and the same screen point', async () => {
+      const { ref, x, y, line } = element((await view()).text, 'Disabled button', 'AXButton')
+      assert.match(line, /enabled=false/)
+      for (const selector of [{ ref }, { x, y }]) {
+        await assert.rejects(ask('act', { ...selector, observe: 'none' }), { code: 'DISABLED' })
+      }
+    })
+
+    await t.test('fill detects a rollback to Locked and stops the batch', async () => {
+      const value = 'Attempted replacement'
+      const receipt = await fill(await ref('Locked field', 'AXTextField'), value)
+      assertVerification(receipt, 'unverified', 'text_mismatch')
+      assert.match(receipt.verification.hint, /Locked/)
+      const observed = await desktop('observe', target)
+      const locked = element(observed.text, 'Locked field', 'AXTextField')
+      assert.match(locked.line, /value=Locked\b/)
+      const counter = element(observed.text, 'Counter', 'AXButton')
+      const initial = await tally()
+      const result = await desktop('batch', { ...target, steps: [
+        { op: 'fill', ref: locked.ref, value }, { op: 'click', ref: counter.ref },
+      ] })
+      assertBatchStop(result, 'fill', 'text_mismatch')
+      assert.equal(await tally(), initial, result.text)
+    })
+
+    await t.test('type verifies digits and detects filtered letters', async () => {
+      const digits = await ref('Digits only', 'AXTextField')
+      await ask('act', { ref: digits, action: 'focus', observe: 'none' })
+      const focus = await ask('observe', { scope: 'focused', axOnly: true })
+      assert.match(focus.text, /AXTextField «Digits only»/)
+      const type = text => ask('input', { kind: 'type', text, observe: 'none' })
+      const accepted = await type('123')
+      assertVerification(accepted, 'verified')
+      assert.ok(accepted.verification.evidence.includes('value_match'), accepted.text)
+      assert.match(element((await view()).text, 'Digits only', 'AXTextField').line, /value=123(?: |$)/)
+      const rejected = await type('abc')
+      assert.match(element((await view()).text, 'Digits only', 'AXTextField').line, /value=123(?: |$)/)
+      assertVerification(rejected, 'unverified', 'text_mismatch')
+    })
+
+    await t.test('secure fill and type verify by character count without exposing text', async () => {
+      const initial = await view()
+      const secure = element(initial.text, '••••', 'AXTextField')
+      assert.match(secure.line, /value=••••/)
+      const filledText = 'NativeSecureFilled42', typedText = 'NativeSecureTyped93'
+      const privateFields = reply => {
+        const serialized = JSON.stringify(reply)
+        for (const value of ['NativeSecureInitial', filledText, typedText]) {
+          assert.ok(!serialized.includes(value), 'Secure fixture text leaked in the response')
+        }
+      }
+      privateFields(initial)
+      const filled = await fill(secure.ref, filledText, { observe: 'full' })
+      privateFields(filled)
+      await fixture.command('protected-length', `protected length ${filledText.length}`)
+      await ask('act', { ref: secure.ref, action: 'focus', observe: 'none' })
+      const typed = await ask('input', { kind: 'type', text: typedText, observe: 'full' })
+      privateFields(typed)
+      privateFields(await ask('observe', { scope: 'focused', axOnly: true }))
+      privateFields(await view())
+      const length = await fixture.command('protected-length', /^protected length \d+$/)
+      assert.equal(length, `protected length ${filledText.length + typedText.length}`)
+      // An AX event alone does not prove the number of characters accepted by a secure field.
+      const receipts = { fill: filled.verification, type: typed.verification, fieldLength: length }
+      assert.deepEqual(
+        [filled, typed].map(reply => [reply.verification?.status, reply.verification?.evidence.includes('value_match')]),
+        [['verified', true], ['verified', true]], JSON.stringify(receipts),
+      )
+    })
+
+    // Both points are inside their respective scroll clips, clear of the scrollbars.
+    const { windows } = await request('winlist', { pid })
+    const geometry = windows.find(w => w.windowId === target.windowId)
+    assert.ok(geometry)
+    const normal = { x: Math.round(geometry.x + 75), y: Math.round(geometry.y + 250) }
+    const reverse = { ...normal, x: normal.x + 267 }
+    const scroll = (point, dy) => ask('input', { kind: 'scroll', ...point, dy, observe: 'none' })
+    await t.test('normal scrollbar reports top boundary and increasing position', async () => {
+      const edge = await scroll(normal, -5)
+      assertVerification(edge, 'unverified', 'scroll_no_movement')
+      assert.equal(edge.scroll?.atEdge, 'start', JSON.stringify(edge))
+      assert.equal(edge.scroll.before, edge.scroll.after, JSON.stringify(edge))
+      const moved = await scroll(normal, 5)
+      assertVerification(moved, 'verified')
+      assert.ok(moved.verification.evidence.includes('scroll_position'), moved.text)
+      assert.equal(moved.scroll?.source, 'scrollbar', JSON.stringify(moved))
+      assert.equal(moved.scroll.axis, 'y', JSON.stringify(moved))
+      assert.ok(moved.scroll.after > moved.scroll.before, JSON.stringify(moved))
+    })
+
+    await t.test('reversed scrollbar detects wrong direction and stops the batch', async () => {
+      const receipt = await scroll(reverse, 5)
+      assertVerification(receipt, 'unverified', 'scroll_direction_mismatch')
+      assert.equal(receipt.scroll?.source, 'scrollbar', JSON.stringify(receipt))
+      assert.ok(receipt.scroll.after < receipt.scroll.before, JSON.stringify(receipt))
+      const observation = await desktop('observe', target)
+      const counter = element(observation.text, 'Counter', 'AXButton')
+      const initial = await tally()
+      const result = await desktop('batch', { ...target, steps: [
+        { op: 'scroll', ...reverse, dy: 5 }, { op: 'click', ref: counter.ref },
+      ] })
+      assertBatchStop(result, 'scroll', 'scroll_direction_mismatch')
+      assert.equal(await tally(), initial, result.text)
+    })
+    await fixture.command('hide-verification', 'verification hidden')
+
+    await t.test('truncated container refs drill down without replacing the whole-window diff baseline', async () => {
+      const target = await open('large')
+      try {
+        const observe = args => request('observe', { ...target, axOnly: true, ...args })
+        const base = await observe({ limit: 1 })
+        assert.equal(base.partial, true, base.text)
+        const rootRef = base.text.match(/^\[(r\d+)\] AXGroup «Large inventory» unread≈[1-9]\d*/m)?.[1]
+        assert.ok(rootRef && base.containerRefs?.includes(rootRef), base.text)
+        assert.ok(base.containerRefs.every(ref => !base.refs.includes(ref)), base.text)
+        assert.doesNotMatch(base.text, /Inventory row 1\b/)
+        const container = { ...target, ref: rootRef, snapshotId: base.snapshotId }
+        await assert.rejects(request('act', container), { code: 'INVALID_REQUEST' })
+        await assert.rejects(request('wait', { ...container, state: { enabled: true }, timeoutMs: 0 }), { code: 'INVALID_REQUEST' })
+        const scoped = await observe({ rootRef, snapshotId: base.snapshotId })
+        assert.match(scoped.text.split('\n')[0], new RegExp(`scope=local rootRef=${rootRef}\\b`))
+        assert.match(scoped.text, /AXRow «Inventory row 1»/)
+        await fixture.command('large-marker', 'large marker on')
+        const diff = await observe({ since: 'latest', limit: 1 })
+        assert.match(diff.diff, /^\[~\].*Whole window marker.*checked=true/m)
+        assert.doesNotMatch(diff.text.split('\n')[0], /rootRef=|scope=local/)
+      } finally { await fixture.command('hide-large', 'large hidden') }
+    })
+
+    await t.test('minimized regular AppKit window is listed but rejects observe, act and input', async () => {
+      mini = startFixture(app, ['--window-state'])
+      assert.equal(await mini.readLine(), 'window-state ready')
+      const opened = await mini.command('open-mini', /^mini \d+$/)
+      const target = { pid: mini.child.pid, windowId: Number(opened.split(' ')[1]) }
+      await published(target)
+      await mini.command('minimize', 'minimizing')
+      const list = await waitFor(() => request('winlist', { pid: target.pid, includeHidden: true }),
+        r => !r.windows.some(w => w.windowId === target.windowId) && r.hiddenWindows?.some(w => w.windowId === target.windowId),
+        'Minimized window did not appear in hiddenWindows')
+      assert.equal(typeof list.otherSpaceCount, 'number')
+      const row = list.hiddenWindows.find(w => w.windowId === target.windowId)
+      assert.ok(row, JSON.stringify(list))
+      assert.equal(row.pid, target.pid)
+      assert.equal(row.title, 'Fixture minimizable')
+      assert.equal(row.state, 'minimized')
+      for (const [op, args] of [
+        ['observe', {}], ['act', { x: 50, y: 50 }], ['input', { kind: 'type', text: 'Never sent' }],
+      ]) {
+        await assert.rejects(request(op, { ...target, ...args }), { code: 'WINDOW_OFFSCREEN' })
+      }
+      const formatted = await desktop('windows', { filter: 'Fixture minimizable', includeHidden: true })
+      assert.match(formatted.text, /^\(没有可见的匹配窗口\)$/m)
+      assert.match(formatted.text, /^不可见窗口（只读，最小化\/隐藏无法直接操作）：$/m)
+      assert.match(formatted.text, new RegExp(`^pid=${target.pid} win=${target.windowId} .+ «Fixture minimizable» \\[minimized\\]$`, 'm'))
+    })
+  } finally {
+    try {
+      plugin?.close()
+      client.close()
+    } finally {
+      const closed = await Promise.allSettled([mini?.close(), fixture?.close()])
+      fs.rmSync(dir, { recursive: true, force: true })
+      for (const result of closed) if (result.status === 'rejected') throw result.reason
+    }
   }
 })
