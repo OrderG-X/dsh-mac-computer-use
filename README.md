@@ -30,10 +30,12 @@
 | 键盘与手势 | `desktop_type`、`desktop_key`、`desktop_scroll`、`desktop_drag` |
 | 画面与文字定位 | `desktop_find_text`、`desktop_screenshot` |
 
-- `desktop_type` 和 `desktop_key` 的 `windowId` 须为该应用当前主窗。
+- `desktop_type` 和 `desktop_key` 的 `windowId` 须为该应用当前主窗；`desktop_type`、`desktop_key`、`desktop_scroll` 优先经由常驻服务执行并返回验证回执（`verification`、`delivery`、`activated` 及滚动位 `scroll`），旧引擎自动回退命令行。
+- 系统快捷键与菜单护栏默认拦截 `⌘Q`（含组合）、`⌥⌘⎋`、`⌘H`/`⌥⌘H`、Finder `⇧⌘⌫`、Apple 菜单及等价危险菜单项（报 `SYSTEM_SHORTCUT_BLOCKED`），显式传入 `allowSystemShortcut: true` 才放行；`⌘W`/`⌘M` 和常用编辑键照常放行。
 - 可交互 AX 元素少于三个时，`desktop_observe` 的窗口观察会在有录屏权限时读取该窗口的内存图像，通过 Apple Vision 返回 `[oN]` 文字和坐标。缺少权限时仍返回已有的 AX 内容和提示。显式 `mode: "marks"` 可生成附图。
-- `desktop_observe` 默认最多返回 60 个条目、4000 个正文字符，上限为 200 和 16000。遇到 `partial` 时按控件名称查询，或缩小观察范围。截断可能遗漏的控件会从删除报告中排除。
-- `desktop_fill` 使用 `value` 替换文本，传 `clear: true` 可清空。无法确认目标焦点或填入值时会返回错误。无障碍密码字段和疑似敏感字段显示为 `••••`。
+- `desktop_observe` 默认最多返回 60 个条目、4000 个正文字符，上限为 200 和 16000。遇到 `partial` 时会额外列出最多 6 个可下钻大容器，可用 `rootRef` + `snapshotId` 局部下钻（不污染整窗 `diff`，容器 ref 不可直接点击或等待）；也可按控件名称查询缩小范围。
+- `desktop_windows` 传 `includeHidden: true` 可同时列出最小化/隐藏窗口（只读）并提示其他桌面空间数量；对最小化、隐藏或跨空间窗口执行操作会返回 `WINDOW_OFFSCREEN`。
+- `desktop_fill` 使用 `value` 替换文本，传 `clear: true` 可清空。受控输入框回滚时会返回 `text_mismatch` 提示，无法确认焦点或写入时返回错误。无障碍密码字段和疑似敏感字段显示为 `••••` 且仅按字符数验真，绝不输出明文；坐标点击命中禁用控件直接报 `DISABLED`。
 - 显式窗口截图只取该窗口。窗口关闭、最小化或无法单独捕获时，请重新列窗口。`desktop_screenshot` 可通过 `output` 保存 PNG。大图或连续截图超过附件额度时返回本地文件路径。临时 PNG 最多保留 12 张，闲置 15 分钟后自动清理。需要长期保存时请指定 `output`。
 - 浮层光标可在插件设置页关闭。显式坐标点击的 `global: true` 会使用真实鼠标。
 
@@ -47,7 +49,7 @@
 {"pid":123,"windowId":456,"steps":[{"op":"fill","ref":"r2","value":"会议记录"},{"op":"click","ref":"r5"},{"op":"wait","text":"已保存"}]}
 ```
 
-提交前检查全部参数。每个动作默认省略中间观察，批末默认返回一次 `diff`；`observe: "full"` 返回完整观察，`"none"` 省略尾随观察。已完成的步骤保留。出错、取消、断线或意外出现窗口时会报告停在哪一步；菜单和显式等待新窗允许产生窗口。断线后重新观察，再决定是否继续。
+提交前检查全部参数（含系统快捷键与菜单护栏）。每个动作默认省略中间观察，批末默认返回一次 `diff`；`observe: "full"` 返回完整观察，`"none"` 省略尾随观察。已完成的步骤保留。出错、取消、断线、意外出现窗口，或命中三类强失效（点击疑似无效 `suspected_noop`、填值/打字内容不符 `text_mismatch`、滚动方向相反 `scroll_direction_mismatch`）时会立刻停步并给出提示；菜单和显式等待新窗允许产生窗口。断线后重新观察，再决定是否继续。
 
 ## 设置页演示接口
 

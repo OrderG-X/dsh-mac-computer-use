@@ -5,7 +5,9 @@ import { spawn, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { batchParams, rejectNul, runBatch, validate, waitParams } from './workflows.js'
+import {
+  batchParams, checkDrill, FINDER_TRASH_BLOCKED, isFinderTrashCandidate, rejectNul, runBatch, shortcutBlockedError, validate, waitParams,
+} from './workflows.js'
 import { engineClient } from './engine-client.js'
 import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, FIFO, fifoOpen, overlayRunning, recordOverlayPid, clearOverlayPid, readConfig } from './setup.js'
 import { PANEL_ROUTE, panelHandler } from './panel.js'
@@ -193,15 +195,18 @@ function specToJsonSchema(spec) {
   return { type: 'object', properties, ...(required.length ? { required } : {}) }
 }
 
+/** strict：与 desktop_batch 步骤共用 validate() 严格校验（类型、范围、枚举、护栏），在任何查询或引擎调用之前执行 */
 function defineTool(options) {
+  const parameters = specToJsonSchema(options.parameters)
   return {
     name: options.name,
     description: options.description,
-    parameters: specToJsonSchema(options.parameters),
+    parameters,
     output: { schema: options.output.schema, render: options.output.render },
     ...(options.presentCall ? { presentCall: options.presentCall } : {}),
     async execute(args, context) {
       rejectNul(args)
+      if (options.strict) validate(args, parameters, options.strict)
       return options.execute(args, context)
     },
   }
@@ -216,6 +221,76 @@ const textOutput = {
 }
 
 const present = (title) => (args) => ({ card: 'generic', title, kind: 'other', rawInput: args })
+
+// ── 动作回执（verify-v1）：只透传白名单字段，id / ok / refs / snapshotId / windowChanges 等内部字段一律不出 ──
+const VERIFY_STATUS = ['verified', 'unverified']
+const VERIFY_REASONS = ['suspected_noop', 'text_mismatch', 'scroll_direction_mismatch', 'scroll_no_movement', 'synthetic_input', 'read_partial']
+const verificationSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    status: { type: 'string', enum: VERIFY_STATUS },
+    reason: { type: 'string', enum: VERIFY_REASONS },
+    evidence: { type: 'array', items: { type: 'string' } },
+    hint: { type: 'string' },
+  },
+  required: ['status', 'evidence'],
+}
+const scrollReceiptSchema = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    axis: { type: 'string', enum: ['x', 'y'] },
+    before: { type: 'number' },
+    after: { type: 'number' },
+    atEdge: { type: 'string', enum: ['start', 'end'] },
+    source: { type: 'string', enum: ['scrollbar', 'anchor'] },
+  },
+  required: ['axis', 'before', 'after', 'source'],
+}
+const actionOutput = {
+  schema: {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+      text: { type: 'string' },
+      verification: verificationSchema,
+      delivery: { type: 'string', enum: ['background', 'foreground'] },
+      activated: { type: 'boolean' },
+      scroll: scrollReceiptSchema,
+    },
+    required: ['text'],
+  },
+  render: (_args, value) => [{ type: 'text', text: value.text }],
+}
+
+function pickVerification(v) {
+  if (!v || typeof v !== 'object' || !VERIFY_STATUS.includes(v.status)) return undefined
+  return {
+    status: v.status,
+    ...(VERIFY_REASONS.includes(v.reason) ? { reason: v.reason } : {}),
+    evidence: Array.isArray(v.evidence) ? v.evidence.filter((e) => typeof e === 'string') : [],
+    ...(typeof v.hint === 'string' ? { hint: v.hint } : {}),
+  }
+}
+
+function pickScroll(s) {
+  if (!s || typeof s !== 'object' || !['x', 'y'].includes(s.axis) || !Number.isFinite(s.before) ||
+      !Number.isFinite(s.after) || !['scrollbar', 'anchor'].includes(s.source)) return undefined
+  return { axis: s.axis, before: s.before, after: s.after, ...(['start', 'end'].includes(s.atEdge) ? { atEdge: s.atEdge } : {}), source: s.source }
+}
+
+/** 引擎回包 → 动作工具输出。旧引擎没有 verification 等字段，自然只剩 { text } */
+export function pickActionResult(r) {
+  const out = { text: typeof r?.text === 'string' ? r.text : String(r?.text ?? '') }
+  const verification = pickVerification(r?.verification)
+  if (verification) out.verification = verification
+  if (r?.delivery === 'background' || r?.delivery === 'foreground') out.delivery = r.delivery
+  if (typeof r?.activated === 'boolean') out.activated = r.activated
+  const scroll = pickScroll(r?.scroll)
+  if (scroll) out.scroll = scroll
+  return out
+}
 
 const imageOutput = {
   schema: { type: 'object', properties: { text: { type: 'string' }, attachment: { oneOf: [{ type: 'object' }, { type: 'string' }] } }, required: ['text'], additionalProperties: false },
@@ -243,9 +318,12 @@ async function findText(text, pid, windowId, limit = 20, signal) {
   })
 }
 
-async function requireWindowShot() {
-  if (!(await engineFeatures()).has('window-shot')) throw new Error('ENGINE_OUTDATED：窗口截图需要 window-shot')
+async function requireWindowShot(signal) {
+  if (!(await engineFeatures(signal)).has('window-shot')) throw new Error('ENGINE_OUTDATED：窗口截图需要 window-shot')
 }
+
+/** settleMs 只发给认识它的引擎（verify-v1）；旧引擎不认这个字段 */
+const settleFor = (features, ms) => (features.has('verify-v1') ? { settleMs: ms } : {})
 
 async function requireService(signal) {
   const bin = cuBin()
@@ -392,9 +470,9 @@ export function apply(ctx, config) {
     }
     return run(argv, 30000, signal)
   }
-  async function targetWindow(args) {
+  async function targetWindow(args, signal) {
     const pid = positiveInt(args.pid, 'pid'), id = positiveInt(args.windowId, 'windowId')
-    const wins = parseWindows(await run(['winlist']))
+    const wins = parseWindows(await run(['winlist'], 30000, signal))
     const w = wins.find(w => (!pid || w.pid === pid) && (!id || w.windowId === id))
     if (!w) throw new Error('目标没有可见窗口或 windowId 不属于该进程')
     return w
@@ -421,8 +499,23 @@ export function apply(ctx, config) {
     exec?.signal?.throwIfAborted()
     if (cursorOn()) ensureCursor().catch(() => {})
     if (args.index != null) positiveInt(args.index, 'index')
-    const { text } = await client.request({ ...args, op: 'act', noCursor: !cursorOn() }, exec)
-    return { text }
+    const verify = (await engineFeatures(exec?.signal)).has('verify-v1')
+    const r = await client.request({ ...args, op: 'act', noCursor: !cursorOn(), ...(verify ? { settleMs: 300 } : {}) }, exec)
+    return pickActionResult(r)
+  }
+  /** ⇧⌘⌫ 只在发给 Finder 时拦（清倒废纸篓）；仅命中候选时才查一次进程表，平时零开销 */
+  async function guardFinderTrash(steps, signal) {
+    const hits = steps.filter(isFinderTrashCandidate)
+    if (!hits.length) return
+    const finder = new Set((await run(['apps'], 5000, signal)).split('\n').map((line) => line.split('\t'))
+      .filter(([, , bundleId]) => (bundleId || '').trim() === 'com.apple.finder')
+      .map(([pid]) => Number(String(pid).replace(/^\*/, '').trim())))
+    if (hits.some((s) => finder.has(Number(s.pid)))) throw shortcutBlockedError(FINDER_TRASH_BLOCKED)
+  }
+  const optionalWindow = (args) => (args.windowId != null ? { windowId: args.windowId } : {})
+  function inputTarget(args) {
+    if (positiveInt(args.pid, 'pid') === undefined) throw new Error('pid 要是正整数，收到的是 undefined')
+    positiveInt(args.windowId, 'windowId')
   }
   const tools = [
     defineTool({
@@ -432,19 +525,35 @@ export function apply(ctx, config) {
         '桌面操作前先用它拿到目标和坐标。仅开启辅助功能时也可读取应用提供的窗口标题。',
       parameters: {
         filter: { type: 'string', description: '可选：按应用名或标题过滤（不区分大小写）' },
+        includeHidden: { type: 'boolean', description: '设为 true 同时列出最小化或隐藏的窗口，并统计其他桌面空间的窗口数' },
       },
       output: textOutput,
       presentCall: present('Desktop windows'),
-      async execute(args) {
-        const wins = parseWindows(await run(['winlist']))
+      async execute(args, exec) {
         const f = (args.filter || '').toLowerCase()
-        const list = f ? wins.filter((w) => w.app.toLowerCase().includes(f) || w.title.toLowerCase().includes(f)) : wins
-        if (!list.length) return { text: '(没有匹配的窗口)' }
-        return {
-          text: list.map((w) =>
-            `pid=${w.pid} win=${w.windowId} ${w.app}${w.title ? ` «${w.title.slice(0, 40)}»` : ''} @(${w.x},${w.y}) ${w.width}×${w.height}`
-          ).join('\n'),
+        const matches = (w) => !f || String(w.app ?? '').toLowerCase().includes(f) || String(w.title ?? '').toLowerCase().includes(f)
+        const label = (w) => `pid=${w.pid} win=${w.windowId} ${w.app ?? ''}${w.title ? ` «${String(w.title).slice(0, 40)}»` : ''}`
+        const line = (w) => `${label(w)} @(${w.x},${w.y}) ${w.width}×${w.height}`
+        if (args.includeHidden !== true) {
+          const list = parseWindows(await run(['winlist'], 30000, exec?.signal)).filter(matches)
+          if (!list.length) return { text: '(没有匹配的窗口)' }
+          return { text: list.map(line).join('\n') }
         }
+        await requireFeature('winstate-v1', exec?.signal)
+        const r = await client.request({ op: 'winlist', includeHidden: true }, exec)
+        const round = (n) => (Number.isFinite(Number(n)) ? Math.round(Number(n)) : 0)
+        const visible = (Array.isArray(r.windows) ? r.windows : []).filter(matches)
+          .map((w) => ({ ...w, x: round(w.x), y: round(w.y), width: round(w.width), height: round(w.height) }))
+        const hidden = (Array.isArray(r.hiddenWindows) ? r.hiddenWindows : []).filter(matches)
+        const otherSpaces = Number.isInteger(r.otherSpaceCount) && r.otherSpaceCount > 0 ? r.otherSpaceCount : 0
+        if (!visible.length && !hidden.length && !otherSpaces) return { text: '(没有匹配的窗口)' }
+        const lines = visible.length ? visible.map(line) : ['(没有可见的匹配窗口)']
+        if (hidden.length) {
+          const state = (w) => (typeof w.state === 'string' && w.state ? w.state : w.minimized ? 'minimized' : 'hidden')
+          lines.push('不可见窗口（只读，最小化/隐藏无法直接操作）：', ...hidden.map((w) => `${label(w)} [${state(w)}]`))
+        }
+        if (otherSpaces) lines.push(`另有 ${otherSpaces} 个窗口在其他桌面空间（不可直接操作）`)
+        return { text: lines.join('\n') }
       },
     }),
 
@@ -468,13 +577,19 @@ export function apply(ctx, config) {
         mode: { type: 'string', enum: ['ax','marks'] }, query: { type: 'string' },
         diff: { description: 'true 与上次比较，或提供 snapshotId', oneOf: [{ type: 'boolean' }, { type: 'string' }] },
         limit: { type: 'integer', description: '默认 60，最多 200' }, maxChars: { type: 'integer', description: '默认 4000，最多 16000' },
+        rootRef: { type: 'string', description: '截断观察列出的容器 ref（如 r12），从该容器内部局部下钻' },
+        snapshotId: { type: 'string', description: '与 rootRef 配合使用的快照 ID' },
       },
       output: { ...imageOutput, render: (args, r) => args.mode === 'marks' ? imageOutput.render(args, r) : textOutput.render(args, r) },
       presentCall: present('Desktop observe'),
       async execute(args, exec) {
-        const { pid, windowId, scope, query, diff, mode = 'ax' } = args
+        const { pid, windowId, scope, query, diff, mode = 'ax', rootRef, snapshotId } = args
+        checkDrill(args)
         const q = { op: 'observe', pid, windowId, scope, query, mode, since: diff === true ? 'latest' : diff || undefined,
-          limit: positiveInt(args.limit, 'limit'), maxChars: positiveInt(args.maxChars, 'maxChars'), noCursor: !cursorOn() }
+          limit: positiveInt(args.limit, 'limit'), maxChars: positiveInt(args.maxChars, 'maxChars'), noCursor: !cursorOn(),
+          ...(rootRef !== undefined ? { rootRef, ...(snapshotId !== undefined ? { snapshotId } : {}) } : {}) }
+        // 旧引擎不认 rootRef，会整窗观察冒充下钻结果：缺 drill-v1 直接拒绝，零请求下发
+        if (rootRef !== undefined) await requireFeature('drill-v1', exec?.signal)
         if (mode !== 'marks') return { text: (await client.request(q, exec)).text }
         const dir = privateDir(), out = path.join(dir, 'marks.png')
         try {
@@ -489,12 +604,12 @@ export function apply(ctx, config) {
       parameters: { ...refParams, action: { type: 'string', enum: ['press','focus','showMenu','increment','decrement'] },
         text: { type: 'string' }, x: { type: 'number' }, y: { type: 'number' },
         global: { type: 'boolean', description: '仅坐标点击可显式移动真实鼠标' } },
-      output: textOutput, presentCall: present('Desktop click'),
+      output: actionOutput, presentCall: present('Desktop click'),
       async execute(args, exec) {
         if (args.ref != null || args.index != null) return act(args, exec)
         if (args.text) {
-          const w = await targetWindow(args)
-          const hits = await findText(args.text, w.pid, w.windowId, 2)
+          const w = await targetWindow(args, exec?.signal)
+          const hits = await findText(args.text, w.pid, w.windowId, 2, exec?.signal)
           if (hits.length !== 1) throw new Error('文字匹配多个位置，请用 desktop_find_text 确定坐标')
           return act({ ...args, windowId: w.windowId, x: hits[0].x, y: hits[0].y }, exec)
         }
@@ -506,7 +621,7 @@ export function apply(ctx, config) {
       name: 'desktop_fill',
       description: '用 ref 填写输入框并回读结果。value 替换原值，clear=true 单独使用时清空。',
       parameters: { ...refParams, value: { type: 'string' }, clear: { type: 'boolean' } },
-      output: textOutput, presentCall: () => ({ card: 'generic', title: 'Desktop fill', kind: 'other' }),
+      output: actionOutput, presentCall: () => ({ card: 'generic', title: 'Desktop fill', kind: 'other' }),
       async execute(args, exec) {
         if (!args.ref && args.index == null) throw new Error('需要 ref 或 index')
         const value = args.value ?? (args.clear === true ? '' : undefined)
@@ -517,10 +632,17 @@ export function apply(ctx, config) {
     defineTool({
       name: 'desktop_menu',
       description: '在后台执行应用菜单。提供完整路径，如 文件>存储为… 或 ["File","Save As..."]。',
-      parameters: { pid: pidParam, windowId: windowParam, path: { required: true, oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] } },
-      output: textOutput, presentCall: present('Desktop menu'),
-      async execute({ pid, windowId, path }, exec) {
-        return { text: (await client.request({ op: 'menu', pid, windowId, path }, exec)).text }
+      parameters: { pid: pidParam, windowId: windowParam, path: { required: true, oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' } }] },
+        allowSystemShortcut: { type: 'boolean', description: '设为 true 才允许触发系统级快捷键或 Apple 菜单' } },
+      output: actionOutput, presentCall: present('Desktop menu'),
+      // pid / windowId / path / allowSystemShortcut 与批内 menu 步骤同一套校验；Apple 菜单护栏在其中（Unicode 空白规范化）
+      strict: 'menu',
+      async execute(args, exec) {
+        const { pid, windowId, path } = args
+        exec?.signal?.throwIfAborted()
+        const features = await engineFeatures(exec?.signal)
+        return pickActionResult(await client.request({ op: 'menu', pid, windowId, path,
+          ...(args.allowSystemShortcut === true ? { allowSystemShortcut: true } : {}), ...settleFor(features, 300) }, exec))
       },
     }),
     defineTool({
@@ -528,8 +650,8 @@ export function apply(ctx, config) {
       description: '用本机 OCR 查找文字，返回匹配位置和置信度。可指定窗口及候选数量。',
       parameters: { text: { type: 'string', required: true }, pid: { type: 'integer' }, windowId: windowParam, limit: { type: 'integer' } },
       output: textOutput, presentCall: present('Desktop find text'),
-      async execute(args) {
-        const hits = await findText(args.text, args.pid, args.windowId, Math.min(200, positiveInt(args.limit, 'limit') || 20))
+      async execute(args, exec) {
+        const hits = await findText(args.text, args.pid, args.windowId, Math.min(200, positiveInt(args.limit, 'limit') || 20), exec?.signal)
         return { text: hits.map(h => '「' + h.text + '」@ (' + Math.round(h.x) + ', ' + Math.round(h.y) + ')  置信度 ' + h.conf).join('\n') }
       },
     }),
@@ -538,21 +660,23 @@ export function apply(ctx, config) {
       description: '需要查看图像时截取指定窗口或主显示器。可指定 PNG 保存路径。',
       parameters: { pid: { type: 'integer' }, windowId: windowParam, maxWidth: { type: 'integer' }, output: { type: 'string' } },
       output: imageOutput, presentCall: present('Desktop screenshot'),
-      async execute(args) {
+      async execute(args, exec) {
+        const signal = exec?.signal
         const maxWidth = positiveInt(args.maxWidth, 'maxWidth')
+        signal?.throwIfAborted()
         const dir = privateDir(), file = path.join(dir, 'shot.png')
         try {
           const a = ['shot']
           let target = '主显示器'
           if (args.pid != null || args.windowId != null) {
-            if (args.windowId != null) await requireService()
-            else await requireWindowShot()
-            const w = await targetWindow(args)
+            if (args.windowId != null) await requireService(signal)
+            else await requireWindowShot(signal)
+            const w = await targetWindow(args, signal)
             target = w.app + ' «' + w.title + '»'
             if (args.windowId != null) a.push('--window', String(w.windowId))
             else a.push('--pid', String(w.pid))
           }
-          const rect = parseRect(await run([...a, '--out', file], 60000))
+          const rect = parseRect(await run([...a, '--out', file], 60000, signal))
           if (!rect) throw new Error('引擎未返回截图范围')
           let scale = 1
           if (maxWidth && maxWidth < rect.width) {
@@ -581,12 +705,18 @@ export function apply(ctx, config) {
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         text: { type: 'string', required: true, description: '要输入的文字' },
       },
-      output: textOutput,
+      output: actionOutput,
       presentCall: present('Desktop type'),
       async execute(args, exec) {
         const signal = exec?.signal
         signal?.throwIfAborted()
+        inputTarget(args)
         cursorSay('label 输入文字')
+        const features = await engineFeatures(signal)
+        if (features.has('input-v1')) {
+          return pickActionResult(await client.request({ op: 'input', kind: 'type', pid: args.pid, ...optionalWindow(args),
+            text: args.text, ...settleFor(features, 300), noCursor: !cursorOn() }, exec))
+        }
         return { text: await report(args.pid, signal, () => routed(args, ['type', String(args.pid), args.text], signal)) }
       },
     }),
@@ -597,8 +727,8 @@ export function apply(ctx, config) {
       parameters: {},
       output: textOutput,
       presentCall: present('Desktop apps'),
-      async execute() {
-        const out = await run(['apps'])
+      async execute(_args, exec) {
+        const out = await run(['apps'], 30000, exec?.signal)
         const list = out.split('\n').filter(Boolean)
         return { text: list.length ? list.join('\n') : '(没有运行中的应用)' }
       },
@@ -630,14 +760,20 @@ export function apply(ctx, config) {
         dy: { type: 'integer', required: true, description: '纵向滚几行（正=向下，负=向上）' },
         dx: { type: 'integer', description: '横向滚几行（正=向右，负=向左），默认 0' },
       },
-      output: textOutput,
+      output: actionOutput,
       presentCall: present('Desktop scroll'),
       async execute(args, exec) {
         const signal = exec?.signal
         signal?.throwIfAborted()
+        inputTarget(args)
         await ensureCursor()
         signal?.throwIfAborted()
         cursorSay(`label ${args.dy < 0 ? '向上滚动' : '向下滚动'}`)
+        const features = await engineFeatures(signal)
+        if (features.has('input-v1')) {
+          return pickActionResult(await client.request({ op: 'input', kind: 'scroll', pid: args.pid, ...optionalWindow(args),
+            x: args.x, y: args.y, dy: args.dy, dx: args.dx ?? 0, ...settleFor(features, 300), noCursor: !cursorOn() }, exec))
+        }
         // scroll-lines：单位是行、正=向下。旧引擎不认这个名字会直接报错，不会按像素反着滚
         const a = ['scroll-lines', String(args.pid), String(args.x), String(args.y), String(args.dy)]
         if (args.dx) a.push(String(args.dx))
@@ -682,12 +818,24 @@ export function apply(ctx, config) {
         pid: { type: 'integer', required: true, description: '目标进程 pid' },
         keycode: { type: 'integer', required: true, description: 'macOS 虚拟键码，例如回车 36' },
         flags: { type: 'array', items: { type: 'string' }, description: '修饰键：cmd / shift / alt / ctrl' },
+        allowSystemShortcut: { type: 'boolean', description: '设为 true 才允许触发系统级快捷键或 Apple 菜单' },
       },
-      output: textOutput,
+      output: actionOutput,
       presentCall: present('Desktop key'),
+      // 与批内 key 步骤同一套严格校验：pid/windowId/keycode 范围、修饰键白名单、allowSystemShortcut 必须是布尔，
+      // 以及静态护栏；全部先于查 Finder、查特性和引擎调用。混入非法修饰键（如 ['cmd','BAD']）不再能绕过 ⌘H 等护栏
+      strict: 'key',
       async execute(args, exec) {
         const signal = exec?.signal
         signal?.throwIfAborted()
+        await guardFinderTrash([args], signal)
+        const features = await engineFeatures(signal)
+        if (features.has('input-v1')) {
+          return pickActionResult(await client.request({ op: 'input', kind: 'key', pid: args.pid, ...optionalWindow(args),
+            keycode: args.keycode, ...(args.flags ? { flags: args.flags } : {}),
+            ...(args.allowSystemShortcut === true ? { allowSystemShortcut: true } : {}), ...settleFor(features, 300), noCursor: !cursorOn() }, exec))
+        }
+        // 旧引擎不认 --allow-system-shortcut，降级路径只传原参数；护栏已在上面跑过
         const a = ['key', String(args.pid), String(args.keycode), ...(args.flags || [])]
         return { text: await report(args.pid, signal, () => routed(args, a, signal)) }
       },
@@ -722,9 +870,15 @@ export function apply(ctx, config) {
       render:(_args,r) => [{type:'text',text:r.text}, ...(r.attachments ?? []).map(attachment => ({type:'image',attachment}))],
     },
     async execute(args, exec) {
+      // 整批预校验：静态护栏（validate 内）、Finder ⇧⌘⌫、下钻特性，任何一项不过都零动作发出
       validate(args, batchTool.parameters, 'batch')
       const signal = exec?.signal
+      await guardFinderTrash(args.steps.filter(s => s.op === 'key').map(s => ({...s, pid:s.pid ?? args.pid})), signal)
+      if (args.steps.some(s => s.op === 'observe' && s.rootRef !== undefined)) await requireFeature('drill-v1', signal)
       await requireFeature('batch-v1', signal)
+      const features = await engineFeatures(signal)
+      const input = features.has('input-v1'), verify = features.has('verify-v1')
+      const settle = verify ? {settleMs:150} : {}
       return client.exclusive(exec, (request, live, connectionSignal) => {
         const actionSignal = signal ? AbortSignal.any([signal, connectionSignal]) : connectionSignal
         return runBatch(args, request, async (s, send) => {
@@ -741,7 +895,12 @@ export function apply(ctx, config) {
             } finally { removeDir(dir) }
           }
           const observe = s.observe ?? 'none'
-          if (op === 'menu') return send({...s,observe})
+          const sendAction = async payload => {
+            const postAt = Date.now()
+            const r = await send(payload)
+            return typeof r?.settledMs === 'number' ? r : { ...r, _postMs: Date.now() - postAt }
+          }
+          if (op === 'menu') return sendAction({...s,observe,...settle})
           if (op === 'click' || op === 'fill') {
             if (op === 'click' && s.text) {
               const hits = await findText(s.text, pid, windowId, 2, actionSignal)
@@ -750,13 +909,18 @@ export function apply(ctx, config) {
             }
             live()
             if (cursorOn()) ensureCursor().catch(() => {})
-            return send({...s,op:'act',observe,noCursor:!cursorOn(),
+            return sendAction({...s,op:'act',observe,noCursor:!cursorOn(),...settle,
               ...(op === 'fill' ? {action:'setValue',value:s.value ?? ''} : {})})
+          }
+          if (!windowId) throw new Error('WINDOW_MISMATCH：目标没有可见窗口')
+          if (input) {
+            if (op === 'scroll') { await ensureCursor().catch(() => {}); live() }
+            // observe:'none'：批内不做逐步回读（尾随观察统一做），否则 ⌘W 关掉当前窗后回读失败会误停跨窗后续步骤
+            return sendAction({...s,op:'input',kind:op,observe:'none',...(op === 'scroll' ? {dx:s.dx ?? 0} : {}),...settle,noCursor:!cursorOn()})
           }
           const argv = op === 'type' ? ['type',String(pid),s.text] :
             op === 'key' ? ['key',String(pid),String(s.keycode),...(s.flags ?? [])] :
             ['scroll-lines',String(pid),String(s.x),String(s.y),String(s.dy),String(s.dx ?? 0),...(!cursorOn() ? ['--no-cursor'] : [])]
-          if (!windowId) throw new Error('WINDOW_MISMATCH：目标没有可见窗口')
           return {text:await routed(s, argv, actionSignal)}
         }, actionSignal)
       })

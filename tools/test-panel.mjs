@@ -10,7 +10,7 @@ import { runInNewContext } from 'node:vm'
 import { tmp, overlay, fifo, pidFile, launcherPidFile, signalTargets, signals } from './test-fixture.mjs'
 
 const { panelHandler, PANEL_ROUTE } = await import('../plugin/panel.js')
-const { overlayState, stopOverlay, readConfig, clearOverlayPid, recordOverlayPid } = await import('../plugin/setup.js')
+const { overlayState, stopOverlay, readConfig, clearOverlayPid, recordOverlayPid, ENGINE_FEATURES } = await import('../plugin/setup.js')
 const { apply } = await import('../plugin/index.js')
 
 let peer, connection, subConnection, route
@@ -54,6 +54,19 @@ test('设置路由要求宿主鉴权，读状态使用隔离的引擎和权限�
     assert.deepEqual(body.perms, { screen: true, ax: false, sessionState: 'unlocked' })
     assert.deepEqual(body.overlay, { installed: false, running: false })
   }
+})
+
+test('引擎增强清单为 8 项，缺任何一项设置页都提示引擎可更新', async () => {
+  assert.deepEqual(ENGINE_FEATURES, ['window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1'])
+  if (process.platform !== 'darwin') return
+  for (const missing of ENGINE_FEATURES) {
+    process.env.DSH_TEST_FEATURES = '-' + missing
+    try { assert.deepEqual((await request()).body.bin, { source: 'env', outdated: true }, missing) }
+    finally { delete process.env.DSH_TEST_FEATURES }
+  }
+  process.env.DSH_TEST_OLD = '1'
+  try { assert.deepEqual((await request()).body.bin, { source: 'env', outdated: true }) } finally { delete process.env.DSH_TEST_OLD }
+  assert.deepEqual((await request()).body.bin, { source: 'env', outdated: false })
 })
 
 test('0.2.3 优先检查 peer，只放行 owner，拒绝跨站且无设置副作用', async () => {
