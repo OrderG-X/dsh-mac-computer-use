@@ -1,6 +1,6 @@
 {
   "name": "dsh-mac-computer-use",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "type": "module",
   "description": "Accessibility-first Mac desktop control for DSH. Observe and act through text in the background, with optional window OCR and screenshots.",
   "license": "MIT",

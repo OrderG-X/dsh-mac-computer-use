@@ -41,7 +41,7 @@ async function withFeatures(spec, fn) {
   try { return await fn() } finally { delete process.env.DSH_TEST_FEATURES; fs.appendFileSync(bin, '\n') }
 }
 const ACTION_TOOLS = ['click', 'fill', 'menu', 'type', 'key', 'scroll']
-const INTERNAL_FIELDS = ['id', 'ok', 'refs', 'snapshotId', 'windowChanges', 'containerRefs', 'debug']
+const INTERNAL_FIELDS = ['id', 'ok', 'refs', 'snapshotId', 'windowChanges', 'containerRefs', 'controlDiff', 'debug']
 /** 按 DSH 子集严格校验输出值：additionalProperties:false 时多一个字段都不行 */
 function assertConforms(v, s, loc = '$') {
   if (s.oneOf) {
@@ -105,6 +105,10 @@ test('macOS 注册 16 个工具及参数契约，Linux/Windows 只挂设置路�
   const stepOf = op => tool('batch').parameters.properties.steps.items.oneOf.find(alt => alt.properties.op.enum[0] === op)
   for (const op of ['key','menu']) assert.ok(stepOf(op).properties.allowSystemShortcut)
   for (const k of ['rootRef','snapshotId']) assert.ok(stepOf('observe').properties[k])
+  for (const schema of [tool('observe').parameters, stepOf('observe')]) {
+    assert.equal(schema.properties.captions.type, 'boolean')
+    assert.ok(!schema.required.includes('captions'))
+  }
   for (const platform of ['linux', 'win32']) {
     const registered = []
     let route
@@ -218,7 +222,7 @@ test('引用、窗口、会话与未经 observe 的旧 index 失效时发出零�
 })
 
 test('status、fill、菜单、脱敏、锁屏、稀疏 OCR、同名 OCR', async () => {
-  assert.match((await run('status')).text,/serve-v3.*screenRecording/)
+  assert.match((await run('status')).text,/serve-v3.*captions-v1.*screenRecording/)
   const fill = await run('fill',{pid:41,ref:'r2',value:'example'})
   assert.match(fill.text,/\[\+\][\s\S]*\[~\].*••••[\s\S]*\[-\]/)
   assert.doesNotMatch(fill.text,/example/)
@@ -743,6 +747,44 @@ test('系统快捷键护栏放行：⌘W/⌘M/⇧⌘H/⌃⌘H/常用编辑键/�
   assert.equal(added.some(([c]) => c === 'apps'), false)
   assert.deepEqual(added.filter(([c]) => c === 'menuAction').map(([, p]) => p), ['Apple > Sleep', ['Apple','Lock Screen']])
   assert.equal(added.filter(([c]) => c === 'inputOp').length, 3)
+})
+
+test('captions 三态透传到 observe 和 batch，非法类型零下发，内部差异标记不出插件', async () => {
+  const before = calls()
+  for (const captions of [null, 0, 1, 'false', 'true', [], {}]) {
+    await assert.rejects(run('observe', {pid:41, captions}), {code:'INVALID_REQUEST'})
+    await assert.rejects(run('batch', {pid:41, steps:[{op:'type',text:'never'}, {op:'observe', captions}]}), {code:'INVALID_REQUEST'})
+  }
+  assert.deepEqual(calls(), before)
+  const modes = [{}, {captions:false}, {captions:true}]
+  for (const params of modes) {
+    const result = await run('observe', {pid:41, ...params})
+    assert.deepEqual(pick(lastRequest('observe'), ['captions']), params)
+    assert.deepEqual(Object.keys(result), ['text'])
+  }
+  const marked = await run('observe', {pid:41, mode:'marks', captions:true})
+  assert.equal(lastRequest('observe').captions, true)
+  assert.ok(!('controlDiff' in marked))
+  const start = requests().length
+  const result = await run('batch', {pid:41, observe:'none', steps:modes.map(params => ({op:'observe', ...params}))})
+  assert.match(result.text, /3\/3 ✓ observe/)
+  assert.deepEqual(requests().slice(start).filter(q => q.op === 'observe').map(q => pick(q, ['captions'])), modes)
+  assert.deepEqual(Object.keys(result), ['text'])
+})
+
+test('缺 captions-v1 时 true 整批预检拒绝，false 与省略均走旧默认', async () => {
+  await withFeatures('-captions-v1', async () => {
+    const start = requests().length
+    await assert.rejects(run('observe', {pid:41, captions:true}), /ENGINE_OUTDATED.*captions-v1/)
+    await assert.rejects(run('batch', {pid:41, steps:[{op:'type', text:'never'}, {op:'observe', captions:true}]}), {code:'ENGINE_OUTDATED'})
+    assert.equal(requests().length, start)
+    for (const params of [{}, {captions:false}]) await run('observe', {pid:41, ...params})
+    const result = await run('batch', {pid:41, observe:'none', steps:[{op:'observe'}, {op:'observe', captions:false}]})
+    assert.match(result.text, /2\/2 ✓ observe/)
+    const sent = requests().slice(start).filter(q => q.op === 'observe')
+    assert.equal(sent.length, 4)
+    assert.ok(sent.every(q => !('captions' in q)))
+  })
 })
 
 test('rootRef/snapshotId 校验与互斥规则在单工具和批处理里都于引擎调用前拒绝', async () => {

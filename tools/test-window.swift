@@ -138,6 +138,85 @@ final class VerificationFixture: NSObject, NSTextFieldDelegate {
     }
 }
 
+// A changing AX reading without notifications isolates ax_diff from ax_event.
+final class CountdownLabel: NSTextField {
+    private let start = ProcessInfo.processInfo.systemUptime
+    override func accessibilityValue() -> String? {
+        let elapsed = Int((ProcessInfo.processInfo.systemUptime - start) * 100)
+        return "Countdown \(max(0, 60000 - elapsed))"
+    }
+}
+
+final class CalculatorFixture: NSObject {
+    let window = NSWindow(contentRect: NSRect(x: 40, y: 90, width: 540, height: 500),
+                          styleMask: [.titled], backing: .buffered, defer: false)
+    let display = NSTextField(labelWithString: "\u{200E}4,736")
+
+    override init() {
+        super.init()
+        window.title = "Fixture calculator"
+        window.animationBehavior = .none
+        let content = window.contentView!
+        for (i, field) in [NSTextField(labelWithString: "\u{200E}128\u{200E}×\u{200E}37"), display].enumerated() {
+            let scroll = NSScrollView(frame: NSRect(x: 18, y: 440 - i*48, width: 250, height: 40))
+            let document = NSView(frame: scroll.bounds)
+            field.frame = NSRect(x: 5, y: 4, width: 224, height: 32)
+            field.font = .systemFont(ofSize: 20)
+            field.setAccessibilityLabel(i == 0 ? "Expression" : "Result")
+            document.addSubview(field)
+            scroll.documentView = document
+            content.addSubview(scroll)
+        }
+        let toolbar = addGroup("Toolbar", frame: NSRect(x: 280, y: 390, width: 255, height: 100), to: content)
+        let reset = NSButton(title: "Reset", target: nil, action: nil)
+        let units = NSTextField()
+        units.stringValue = "Angle"
+        units.setAccessibilityLabel("Units")
+        let bound = NSTextField(labelWithString: "Bound legend")
+        let duplicate = NSTextField(labelWithString: "  RESET  ")
+        for (i, view) in [reset, duplicate, units, bound].enumerated() {
+            view.frame = NSRect(x: (i%2)*122, y: 53 - (i/2)*44, width: 115, height: 32)
+            toolbar.addSubview(view)
+            view.setAccessibilityParent(toolbar)
+        }
+        units.setAccessibilityTitleUIElement(bound)
+        toolbar.setAccessibilityChildren(NSAccessibility.unignoredChildren(from: toolbar.subviews))
+        for i in 0..<24 {
+            let key = NSButton(title: "Key \(i)", target: nil, action: nil)
+            if i == 0 { key.target = self; key.action = #selector(zero) }
+            key.frame = NSRect(x: 14 + (i%6)*86, y: 240 - (i/6)*55, width: 80, height: 36)
+            content.addSubview(key)
+        }
+        let noop = NSButton(title: "No change", target: self, action: #selector(noChange))
+        noop.isBordered = false
+        noop.frame = NSRect(x: 14, y: 315, width: 124, height: 36)
+        content.addSubview(noop)
+        let timer = CountdownLabel(labelWithString: "Countdown")
+        timer.frame = NSRect(x: 155, y: 315, width: 180, height: 36)
+        timer.setAccessibilityLabel("Countdown")
+        content.addSubview(timer)
+    }
+
+    @objc private func noChange() { emit("noop delivered") }
+
+    @objc private func zero() {
+        display.stringValue = "\u{200E}0"
+        NSAccessibility.post(element: display, notification: .valueChanged)
+    }
+
+    func flood() {
+        let group = addGroup("Readings", frame: NSRect(x: 10, y: 8, width: 510, height: 45), to: window.contentView!)
+        group.setAccessibilityRole(.list)
+        for i in 1...300 {
+            let item = NSTextField(labelWithString: "Sample \(i)")
+            item.frame = NSRect(x: i % 10 * 50, y: i % 3 * 14, width: 48, height: 13)
+            group.addSubview(item)
+            item.setAccessibilityParent(group)
+        }
+        group.setAccessibilityChildren(NSAccessibility.unignoredChildren(from: group.subviews))
+    }
+}
+
 final class LargeFixture {
     let window = NSWindow(contentRect: NSRect(x: 40, y: 90, width: 400, height: 300),
                           styleMask: [.titled], backing: .buffered, defer: false)
@@ -201,6 +280,7 @@ final class Harness: NSObject, NSApplicationDelegate {
     let privacy = NSWindow(contentRect:NSRect(x:100,y:120,width:540,height:300),styleMask:[.titled],backing:.buffered,defer:false)
     let modalGroup = NSView(frame:NSRect(x:20,y:15,width:180,height:40))
     var verification: VerificationFixture?
+    var calculator: CalculatorFixture?
     var large: LargeFixture?
     func configurePrivacy() {
         privacy.title = "Fixture form"
@@ -236,6 +316,14 @@ final class Harness: NSObject, NSApplicationDelegate {
             label.frame = NSRect(x:i*125,y:5,width:120,height:24)
             captions.addSubview(label)
         }
+        let pin = NSTextField(labelWithString: "PIN")
+        pin.frame = NSRect(x: 320, y: 5, width: 38, height: 24)
+        captions.addSubview(pin)
+        let wrapper = NSScrollView(frame: NSRect(x: 370, y: 4, width: 125, height: 28))
+        let wrapped = NSTextField(labelWithString: "Papaya-819")
+        wrapped.frame = wrapper.bounds
+        wrapper.documentView = wrapped
+        captions.addSubview(wrapper)
         let controls = group("Actions",32)
         let button = NSButton(title:"Attach dialog",target:self,action:#selector(showModalGroup))
         button.frame = NSRect(x:4,y:3,width:130,height:30)
@@ -389,6 +477,21 @@ final class Harness: NSObject, NSApplicationDelegate {
                 emit("verification hidden")
             case "protected-length":
                 if let fixture = self.verification { emit("protected length \(fixture.secureLength)") }
+            case "calculator":
+                let fixture = CalculatorFixture()
+                self.calculator = fixture
+                fixture.window.orderBack(nil)
+                emit("calculator \(fixture.window.windowNumber)")
+            case "calculator-flood":
+                self.calculator?.flood()
+                emit("readings ready")
+            case "calculator-private":
+                self.calculator?.display.setAccessibilityLabel("Password")
+                emit("private ready")
+            case "hide-calculator":
+                self.calculator?.window.orderOut(nil)
+                self.calculator = nil
+                emit("calculator hidden")
             case "large":
                 let fixture = LargeFixture()
                 self.large = fixture

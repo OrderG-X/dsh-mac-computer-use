@@ -82,14 +82,23 @@ export function isFinderTrashCandidate(s) {
   return flags.has('cmd') && flags.has('shift')
 }
 
-/** desktop_observe 局部下钻：rootRef 只能从窗口观察的容器 ref 开始，与 diff、非窗口 scope 互斥 */
-export function checkDrill(s, name = 'observe') {
+/** 单工具和整批步骤在访问引擎前共用的观察参数检查。 */
+export function checkObserve(s, name = 'observe') {
+  if ('captions' in s) valid(typeof s.captions === 'boolean', name + '.captions')
   if (s.rootRef !== undefined) {
     valid(typeof s.rootRef === 'string' && /^r\d+$/.test(s.rootRef), name + '.rootRef')
     valid(s.diff === undefined, name + '.diff')
     valid(s.scope === undefined || s.scope === 'window', name + '.scope')
     if (s.snapshotId !== undefined) valid(nonblank(s.snapshotId), name + '.snapshotId')
   } else valid(s.snapshotId === undefined, name + '.snapshotId')
+}
+
+// 在 batchStart 前处理所有观察步骤。旧引擎默认只列控件，不能保证列出静态文本。
+export function observeRequest(request, features) {
+  if (request.captions === undefined || features.has('captions-v1')) return request
+  if (request.captions) throw Object.assign(new Error('ENGINE_OUTDATED：请更新引擎以启用 captions-v1'), {code:'ENGINE_OUTDATED'})
+  const { captions, ...legacy } = request
+  return legacy
 }
 
 // JSONL and argv tools accept the same strings, including nested batch parameters.
@@ -140,7 +149,7 @@ export function validate(args, schema, op) {
       valid(parts.length >= 2 && parts.length <= 12 && parts.every(nonblank), 'menu.path')
     }
     if (name === 'observe' && typeof s.diff === 'string') valid(nonblank(s.diff), 'observe.diff')
-    if (name === 'observe') checkDrill(s)
+    if (name === 'observe') checkObserve(s)
   }
   check(args, op)
   for (const step of args.steps ?? []) check(step, step.op)

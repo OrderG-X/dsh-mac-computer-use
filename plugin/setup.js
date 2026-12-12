@@ -46,7 +46,7 @@ export const UPDATE_CMD = 'cd ~ && { [ -d dsh-mac-computer-use ] || git clone ht
 /** 协议号不变的引擎增强（dsh-cu features）。缺了不拦着用，只在设置页提示「引擎可以更新」 */
 export const ENGINE_FEATURES = [
   'window-shot', 'serve-v3', 'wait-v1', 'batch-v1',
-  'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1',
+  'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1', 'captions-v1',
 ]
 
 /** 找不到二进制时的报错：必须自带公开安装步骤，不能只有本机才看得懂的路径提示。 */

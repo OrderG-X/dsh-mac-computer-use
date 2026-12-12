@@ -2,6 +2,12 @@
 
 本文件汇总 `dsh-mac-computer-use` 历次正式发布记录，完整安装包与附件见 [GitHub Releases](https://github.com/OrderG-X/dsh-mac-computer-use/releases)。
 
+## 2.2.1
+
+- **默认保留独立只读文本（#3，`captions-v1`）**：`desktop_observe` 默认（省略 `captions`）在控件优先用完预算后，于剩余额度内附带不与按钮/标签重合的独立 `AXStaticText` 读数（如计算器显示屏 `128×37`、`4,736` 与状态栏文字），并同步剔除系统插入的不可见双向控制符（`U+200E` 等），使观察输出、`query` 搜索与 `desktop_wait(ref, state.value)` 均稳定命中。
+- **新增 `captions` 三态参数**：`desktop_observe`（及 `desktop_batch` 的 `observe` 步骤）支持可选 `captions` 布尔参数——省略为「控件优先 + 独立只读文本」、`true` 返回全部非敏感静态文本（缺 `captions-v1` 的旧引擎报 `ENGINE_OUTDATED`）、`false` 恢复仅返回控件；控件顺序、`index` 编号、稀疏 OCR 触发及 `marks` 蓝框均与旧版完全一致。
+- **只读引用安全与隐私加固**：只读静态文本行标记 `readonly=true` 且无 `index=`，传入 `desktop_click` / `desktop_fill` 直接报 `INVALID_REQUEST`（不再降级坐标点击）；支持 `desktop_wait(ref, state.value)` 读取变化；局部/整窗扫描残缺时默认阻断只读文本（`texts=blocked`），跨容器局部观察与动作回执自动做全窗敏感近邻核验，只读文本变动不计入动作验真证据 `ax_diff`，并按元素过滤动作前闲时噪声通知。
+
 ## 2.2.0
 
 - **常驻输入与动作验真（`input-v1`、`verify-v1`）**：`desktop_type`、`desktop_key`、`desktop_scroll` 迁入常驻 `serve`（缺特性自动回退命令行），6 个动作工具统一返回结构化 `verification`、`delivery`（`background`/`foreground`）、`activated` 和滚动位回执（`scroll`），以 AXObserver 事件沉降替换固定等待，敏感密码框通过字符数安全验真且零明文泄漏。

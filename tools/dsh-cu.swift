@@ -112,7 +112,7 @@ func requireAX() {
 let ENGINE_PROTOCOL = 2
 let ENGINE_CAPS = [
     "window-shot", "serve-v3", "wait-v1", "batch-v1",
-    "input-v1", "verify-v1", "drill-v1", "winstate-v1"
+    "input-v1", "verify-v1", "drill-v1", "winstate-v1", "captions-v1"
 ]
 
 /// 光标浮层的 FIFO：本用户私有临时目录（DARWIN_USER_TEMP_DIR，0700）下，别的账号占不了也读不到。
@@ -1442,12 +1442,23 @@ func matchingWindow(_ app: AXUIElement, _ target: WindowTarget, prepare: Bool = 
     return candidates.count == 1 ? candidates[0].0 : nil
 }
 
+func stripBidi(_ s: String) -> String {
+    func isControl(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x061C, 0x200E, 0x200F, 0x202A...0x202E, 0x2066...0x2069: return true
+        default: return false
+        }
+    }
+    guard s.unicodeScalars.contains(where: isControl) else { return s }
+    return String(s.unicodeScalars.filter { !isControl($0) })
+}
+
 func cleanText(_ s: String) -> String {
-    String(s.prefix(512)).components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ")
+    stripBidi(String(s.prefix(512))).components(separatedBy: .newlines).joined(separator: " ").replacingOccurrences(of: "\t", with: " ")
 }
 
 func sensitive(_ string: String) -> Bool {
-    string.range(of: #"pass(word|code|wd|phrase)|\bpwd\b|\bpin\b|(api|access|private)[_\s-]?key|secret|token|one.?time|verification.?code|otp|密码|密碼|口令|密钥|密鑰|验证码|驗證碼|\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"#,
+    stripBidi(string).range(of: #"pass(word|code|wd|phrase)|\bpwd\b|\bpin\b|(api|access|private)[_\s-]?key|secret|token|one.?time|verification.?code|otp|密码|密碼|口令|密钥|密鑰|验证码|驗證碼|\b(?:Bearer\s+[A-Za-z0-9._~+/=-]{8,}|gh[pousr]_[A-Za-z0-9]{16,}|sk-[A-Za-z0-9_-]{16,}|eyJ[A-Za-z0-9_-]+\.eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)"#,
                  options: [.regularExpression, .caseInsensitive]) != nil
 }
 
@@ -1457,20 +1468,50 @@ private func redactedText(_ text: String) -> String {
 
 private var textInputRoles: Set<String> { ["AXTextField","AXTextArea","AXComboBox","AXSearchField"] }
 private func digitLabel(_ s: String) -> Bool {
-    s.range(of: #"(第\s*[0-9一二三四五六七八九十]+\s*位|\b(digit|code|pin)[\s_#-]*[0-9]+\b)"#,
+    stripBidi(s).range(of: #"(第\s*[0-9一二三四五六七八九十]+\s*位|\b(digit|code|pin)[\s_#-]*[0-9]+\b)"#,
             options: [.regularExpression, .caseInsensitive]) != nil
+}
+
+enum CaptionMode {
+    case none, auto, all
+    init(_ value: Any?) throws {
+        guard let value = value else { self = .auto; return }
+        guard let flag = jsonBool(value) else { throw ServiceError("INVALID_REQUEST", "captions 必须是布尔值") }
+        self = flag ? .all : .none
+    }
+    var flag: Bool? { self == .auto ? nil : self == .all }
+}
+
+// Sibling probes, AXTitleUIElement and the main walk must classify the same sample.
+// This cache lives only for the current scan, never in an Entry or Snapshot.
+final class AXValues {
+    private var samples = [AXUIElement: (AXError, CFTypeRef?)]()
+    func read(_ el: AXUIElement) -> (AXError, CFTypeRef?) {
+        if let sample = samples[el] { return sample }
+        guard !ScanClock.expired else { return (.cannotComplete, nil) }
+        var raw: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(el, "AXValue" as CFString, &raw)
+        let sample = (status, status == .success ? raw : nil)
+        samples[el] = sample
+        return sample
+    }
 }
 
 struct AXIdentity {
     let role: String, subrole: String, name: String
-    let secret: Bool
+    let labelElement: AXUIElement?
+    let ownSensitive: Bool, secret: Bool, sensitiveValue: Bool
+    let safeValue: String?, checked: Bool?
     let signature: String
-    init(_ el: AXUIElement, role knownRole: String? = nil, inherited: Bool = false) {
+    init(_ el: AXUIElement, role knownRole: String? = nil, inherited: Bool = false, values: AXValues = AXValues()) {
         var readFailed = false
         func readOptional(_ target: AXUIElement, _ key: String) -> CFTypeRef? {
             guard !ScanClock.expired else { readFailed = true; return nil }
             var out: CFTypeRef?
-            let err = AXUIElementCopyAttributeValue(target, key as CFString, &out)
+            let err: AXError
+            if key == "AXValue" { (err, out) = values.read(target) }
+            // Optional metadata failures protect this identity without interrupting the walk.
+            else { err = AXUIElementCopyAttributeValue(target, key as CFString, &out) }
             if err == .success { return out }
             if err != .attributeUnsupported && err != .noValue { readFailed = true }
             return nil
@@ -1488,16 +1529,25 @@ struct AXIdentity {
         let title = readStrOpt(el, "AXTitle") ?? ""
         let description = readStrOpt(el, "AXDescription") ?? ""
         let titleElement = axElement(readOptional(el, "AXTitleUIElement"))
+        labelElement = titleElement
         if let label = titleElement { AXUIElementSetMessagingTimeout(label, 0.15) }
         let titled = titleElement.flatMap { readStrOpt($0, "AXTitle") ?? (readStrOpt($0, "AXRole") == "AXStaticText" ? readStrOpt($0, "AXValue") : nil) }
         let labels = [title, titled, description, readStrOpt(el, "AXPlaceholderValue"), readStrOpt(el, "AXHelp")].compactMap { $0 }
         let name = labels.first { !$0.isEmpty } ?? ""
-        let caption = role == "AXStaticText" ? readStrOpt(el, "AXValue") ?? "" : ""
-        let sensitiveLabel = role == "AXStaticText" && (sensitive(caption) || digitLabel(caption))
+        let raw = readOptional(el, "AXValue")
+        let value = raw as? String ?? (raw as? NSNumber)?.stringValue
+        let isStatic = role == "AXStaticText"
+        if isStatic && raw != nil && value == nil { readFailed = true }
         let isTextField = textInputRoles.contains(role)
         let metadata = (labels + [id]).joined(separator: " ")
-        secret = inherited || readFailed || sensitiveLabel || subrole == "AXSecureTextField" || sensitive(metadata) || (role == "AXStaticText" && digitLabel(metadata)) ||
+        let privateValue = value.map(sensitive) == true
+        ownSensitive = subrole == "AXSecureTextField" || sensitive(metadata) ||
+            (isStatic && (privateValue || digitLabel(metadata) || value.map(digitLabel) == true)) ||
             (isTextField && (digitLabel(metadata) || name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+        secret = inherited || readFailed || ownSensitive
+        sensitiveValue = secret || privateValue
+        safeValue = sensitiveValue ? nil : value.map(cleanText)
+        checked = sensitiveValue ? nil : (raw as? NSNumber)?.boolValue
         // Only an opaque fingerprint of the original identity persists for sensitive fields.
         let key = [role, subrole, id, name].joined(separator: "\u{1f}")
         signature = Data(SHA256.hash(data: Data(key.utf8))).base64EncodedString()
@@ -1529,6 +1579,8 @@ struct Entry {
     var parent: AXBranch? = nil
     var countsAsControl = false
     var captionOnly = false
+    var standaloneText = false
+    var safeValue: String? = nil
     var confidence: Float? = nil
     let el: AXUIElement?
     let role: String
@@ -1546,11 +1598,24 @@ struct Entry {
         }
         return false
     }
+    func matches(_ query: String) -> Bool {
+        query.isEmpty || [name, role, parentPath, safeValue ?? ""].joined(separator: " ").localizedCaseInsensitiveContains(query)
+    }
+    func eligibleText(_ mode: CaptionMode, searching: Bool) -> Bool {
+        let hasValue = safeValue?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+        let hasName = !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        switch mode {
+        case .none: return false
+        case .auto: return !secret && standaloneText && (hasValue || (searching && hasName))
+        case .all: return hasValue || hasName
+        }
+    }
     var line: String {
         let point = rect.map { " @\(Int($0.midX)),\(Int($0.midY))" } ?? ""
         let path = parentPath.isEmpty ? "" : " in \(parentPath)"
         let detail = state.isEmpty ? "" : " " + state.joined(separator: " ")
-        return "[\(ref)] \(role) «\(name)»\(point)\(detail)\(path)"
+        let readonly = captionOnly ? " readonly=true" : ""
+        return "[\(ref)] \(role) «\(name)»\(point)\(detail)\(readonly)\(path)"
     }
 }
 
@@ -1582,10 +1647,12 @@ final class ContainerCandidate {
 
 struct WindowScan {
     var entries: [Entry] = [], masks: [CGRect] = []
+    private(set) var sensitiveLabels = [CGRect]()
     var partial: String?
     var containers: [ContainerCandidate] = []
     var sparse: Bool { entries.lazy.filter { $0.countsAsControl }.prefix(3).count < 3 }
-    init(root: AXUIElement?, target: WindowTarget, menu: Bool, finder: Bool, branch: AXBranch? = nil, includeCaptions: Bool = false, until: TimeInterval = .infinity) {
+    init(root: AXUIElement?, target: WindowTarget, menu: Bool, finder: Bool, branch: AXBranch? = nil,
+         captionMode: CaptionMode = .none, until: TimeInterval = .infinity, values: AXValues = AXValues()) {
         guard let root = root else { partial = "AX_UNAVAILABLE"; return }
         let deadline = min(until, ProcessInfo.processInfo.systemUptime + 2.5)
         ScanClock.deadline = deadline
@@ -1596,7 +1663,7 @@ struct WindowScan {
             ScanClock.deadline = nil
         }
         var seen = AXSeen(), visited = 0
-        let rootSecret = (branch?.inheritedSecret ?? false) || hasSensitiveContext(root)
+        let rootSecret = (branch?.inheritedSecret ?? false) || hasSensitiveContext(root, values: values)
         // A local scan owns its candidate counts; never mutate candidates from a saved snapshot.
         var stack = [(root, rootSecret ? "" : branch?.path ?? "", rootSecret, nil as AXBranch?)]
         let containerRoles: Set<String> = ["AXScrollArea", "AXTable", "AXOutline", "AXList", "AXBrowser",
@@ -1604,6 +1671,7 @@ struct WindowScan {
         let actions: Set<String> = ["AXPress", "AXConfirm", "AXShowMenu", "AXIncrement", "AXDecrement"]
         let roles = INTERACTIVE.union(["AXRow", "AXCell", "AXOutlineRow", "AXMenuButton", "AXMenuBarItem"])
         var positions: [String: [Int]] = [:]
+        var boundLabels = Set<AXUIElement>()
         while let (el, path, inherited, parent) = stack.popLast() {
             guard visited < 2500, ProcessInfo.processInfo.systemUptime < deadline else {
                 partial = visited >= 2500 ? "nodes" : "time"; ContainerCandidate.countUnread(1, from: parent); break
@@ -1612,7 +1680,7 @@ struct WindowScan {
             visited += 1
             AXUIElementSetMessagingTimeout(el, Float(min(0.15, max(0.001, deadline - ProcessInfo.processInfo.systemUptime))))
             let identity = str(el, "AXRole").flatMap { role in
-                role.isEmpty ? nil : AXIdentity(el, role: role, inherited: inherited)
+                role.isEmpty ? nil : AXIdentity(el, role: role, inherited: inherited, values: values)
             }
             if let id = identity {
                 let box = frame(el)
@@ -1620,6 +1688,7 @@ struct WindowScan {
                     if let r = box, !r.isEmpty { masks.append(r) }
                     else { partial = partial ?? "AX_UNAVAILABLE" }
                 }
+                if id.ownSensitive, id.role == "AXStaticText", let r = box, !r.isEmpty { sensitiveLabels.append(r) }
                 if ScanClock.expired { partial = "time"; ContainerCandidate.countUnread(1, from: parent); break }
                 var names: CFArray?
                 _ = ScanClock.checked(AXUIElementCopyActionNames(el, &names))
@@ -1630,23 +1699,38 @@ struct WindowScan {
                 // Keep static captions temporarily so inset button twins can inherit their label.
                 let caption = id.role == "AXStaticText" && !interactive
                 if interactive || caption, menu || box.map({ target.rect.intersects($0) }) != false {
+                    if captionMode == .auto, interactive, let label = id.labelElement, !ScanClock.expired {
+                        boundLabels.insert(label)
+                        // AppKit may bind an ignored NSTextField wrapper while exposing
+                        // only its single static cell in the parent's AXChildren.
+                        var rawRole: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(label, "AXRole" as CFString, &rawRole) == .success,
+                           rawRole as? String == "AXUnknown" {
+                            var rawCells: CFTypeRef?
+                            if AXUIElementCopyAttributeValue(label, kAXChildrenAttribute as CFString, &rawCells) == .success,
+                               let cells = rawCells as? [AXUIElement], cells.count == 1 {
+                                boundLabels.insert(cells[0])
+                            }
+                        }
+                    }
                     var states: [String] = []
                     for (key, label) in [("AXEnabled","enabled"), ("AXFocused","focused"), ("AXExpanded","expanded"), ("AXSelected","selected")] {
                         if let flag = attr(el, key) as? Bool { states.append("\(label)=\(flag)") }
                     }
-                    if id.secret { states.append("value=••••") }
-                    else if !caption || includeCaptions, let v = attr(el, "AXValue") {
-                        if let n = v as? NSNumber {
-                            if ["AXCheckBox","AXRadioButton","AXSwitch"].contains(id.role) { states.append("checked=\(n.boolValue)") }
-                            states.append("value=\(n)")
-                        } else if let t = v as? String { states.append("value=\(redactedText(t))") }
+                    if id.sensitiveValue { states.append("value=••••") }
+                    else if let value = id.safeValue {
+                        if let checked = id.checked, ["AXCheckBox","AXRadioButton","AXSwitch"].contains(id.role) {
+                            states.append("checked=\(checked)")
+                        }
+                        states.append("value=\(value)")
                     }
                     let chrome = id.role == "AXWindow" || ["AXCloseButton","AXMinimizeButton","AXZoomButton","AXFullScreenButton"].contains(id.subrole)
                     let structural = ["AXStaticText","AXRow","AXCell","AXOutlineRow"].contains(id.role)
                     let actionable = !actions.isDisjoint(with: supported)
                     let control = id.role == "AXGroup" ? supported.contains("AXPress") : (interactive && (!structural || actionable))
-                    let e = Entry(parent: parent, countsAsControl: !chrome && control, captionOnly: caption, el: el, role: id.role,
-                                  name: caption && id.name.isEmpty ? redactedText(str(el, "AXValue") ?? "") : id.name, signature: id.signature, parentPath: path,
+                    let e = Entry(parent: parent, countsAsControl: !chrome && control,
+                                  captionOnly: caption, safeValue: id.safeValue, el: el, role: id.role,
+                                  name: caption && id.name.isEmpty ? id.safeValue ?? "" : id.name, signature: id.signature, parentPath: path,
                                   rect: box, press: supported.contains("AXPress"), secret: id.secret, state: states)
                     // Search neighbouring 8pt buckets as coincident centres can straddle a boundary.
                     if let r = box, !r.isEmpty {
@@ -1707,11 +1791,37 @@ struct WindowScan {
             let childSecret = identity?.secret ?? true
             let siblings = raw as? [AXUIElement] ?? []
             if siblings.count < take { partial = partial ?? "AX_UNAVAILABLE" }
-            let labelled = sensitiveSiblings(siblings, incomplete: siblings.count < count)
+            let labelled = sensitiveSiblings(siblings, incomplete: siblings.count < count, values: values)
             for i in siblings.indices.reversed() { stack.append((siblings[i], context, childSecret || labelled.contains(i), branch)) }
         }
         for (_, _, _, parent) in stack { ContainerCandidate.countUnread(1, from: parent) }
-        if !includeCaptions { entries.removeAll(where: \.captionOnly) }
+        if captionMode == .none { entries.removeAll(where: \.captionOnly) }
+        guard captionMode == .auto else { return }
+        // Compare against the surviving controls after inset/button deduplication.
+        func normalized(_ text: String) -> String { text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        var names = [ObjectIdentifier?: Set<String>]()
+        for e in entries where !e.captionOnly && !e.name.isEmpty {
+            names[e.parent.map(ObjectIdentifier.init), default: []].insert(normalized(e.name))
+        }
+        for i in entries.indices where entries[i].captionOnly && !entries[i].secret {
+            let e = entries[i]
+            guard let el = e.el, !boundLabels.contains(el) else { continue }
+            guard !blocksCaption(e.rect) else { continue }
+            let siblings = names[e.parent.map(ObjectIdentifier.init)] ?? []
+            entries[i].standaloneText = !siblings.contains(normalized(e.name)) && !siblings.contains(normalized(e.safeValue ?? ""))
+        }
+    }
+
+    func blocksCaption(_ rect: CGRect?) -> Bool {
+        guard !masks.isEmpty else { return false }
+        guard let r = rect, !r.isEmpty else { return true }
+        return nearSensitive(r, labels: sensitiveLabels, masks: masks)
+    }
+
+    func blocksDeletion(_ entry: Entry) -> Bool {
+        if entry.captionOnly { return blocksCaption(entry.rect) }
+        guard let rect = entry.rect else { return false }
+        return masks.contains { $0.intersects(rect) }
     }
 }
 
@@ -1766,8 +1876,38 @@ private func singleInputSlot(_ root: AXUIElement, role: String) -> SlotProbe {
     return fields.count == 1 ? .field(fields[0]) : .none
 }
 
+// A scroll view can wrap a single display or a whole document. Only inspect
+// candidates next to a label, and retain protection if the probe is inconclusive.
+private func isSingleValueScrollArea(_ el: AXUIElement) -> Bool {
+    var stack = [(el, 0)], seen = AXSeen(), remaining = 32, found = false
+    while let (node, depth) = stack.popLast() {
+        guard !ScanClock.expired, depth <= 5 else { return true }
+        guard seen.insert(node) else { continue }
+        AXUIElementSetMessagingTimeout(node, 0.15)
+        let (ok, role) = strictRole(node)
+        guard ok, !role.isEmpty else { return true }
+        if role == "AXStaticText" || textInputRoles.contains(role) {
+            if found { return false }
+            found = true
+            continue
+        }
+        if role == "AXScrollBar" { continue }
+        var count: CFIndex = 0, raw: CFArray?
+        let status = ScanClock.checked(AXUIElementGetAttributeValueCount(node, kAXChildrenAttribute as CFString, &count))
+        if status == .noValue || status == .attributeUnsupported { continue }
+        guard status == .success, count <= remaining else { return true }
+        if count == 0 { continue }
+        remaining -= count
+        guard ScanClock.checked(AXUIElementCopyAttributeValues(node, kAXChildrenAttribute as CFString, 0, count, &raw)) == .success,
+              let items = raw as? [AXUIElement], items.count == count else { return true }
+        for child in items { stack.append((child, depth + 1)) }
+    }
+    return found
+}
+
 // AX often exposes labels and one-character code boxes as independent siblings.
-private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool) -> Set<Int> {
+private var inputWrappers: Set<String> { ["AXGroup","AXCell","AXUnknown"] }
+private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool, values: AXValues = AXValues()) -> Set<Int> {
     var roles = [String](), labels = Set<Int>(), unverified = false
     for (i, el) in siblings.enumerated() {
         if ScanClock.expired { return Set(siblings.indices) }
@@ -1778,9 +1918,10 @@ private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool) -> S
             unverified = true
             labels.insert(i)
         } else if role == "AXStaticText" {
-            if AXIdentity(el, role: role).secret { labels.insert(i) }
+            if AXIdentity(el, role: role, values: values).secret { labels.insert(i) }
         }
     }
+    // A scroll area can contain a whole document, not a single segmented input.
     let slots = roles.indices.filter { ["AXTextField","AXGroup","AXCell","AXUnknown"].contains(roles[$0]) }
     var boxes: [(Int, CGRect?)] = []
     if slots.count >= 4 {
@@ -1793,8 +1934,7 @@ private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool) -> S
                 unverified = true
                 boxes.append((i, nil))
             case .field(let field):
-                var out: CFTypeRef?
-                let status = ScanClock.checked(AXUIElementCopyAttributeValue(field, "AXValue" as CFString, &out))
+                let (status, out) = values.read(field)
                 if status != .success && status != .noValue && status != .attributeUnsupported {
                     unverified = true
                     boxes.append((i, nil))
@@ -1805,19 +1945,20 @@ private func sensitiveSiblings(_ siblings: [AXUIElement], incomplete: Bool) -> S
             }
         }
     }
-    return redactedSiblings(roles, labels: labels, boxes: boxes, incomplete: incomplete || unverified)
+    let candidates = redactedSiblings(roles, labels: labels, boxes: boxes, incomplete: incomplete || unverified)
+    return candidates.filter { roles[$0] != "AXScrollArea" || isSingleValueScrollArea(siblings[$0]) }
 }
 
 private func redactedSiblings(_ roles: [String], labels: Set<Int>, boxes: [(Int, CGRect?)], incomplete: Bool) -> Set<Int> {
     var hidden = Set<Int>()
     for i in labels {
         for n in [i-1, i+1] where roles.indices.contains(n) {
-            if textInputRoles.contains(roles[n]) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(roles[n]) { hidden.insert(n) }
+            if mayContainInput(roles[n]) { hidden.insert(n) }
         }
     }
     // A truncated or unverified sibling list cannot rule out a label or segmented code.
     if incomplete {
-        hidden.formUnion(roles.indices.filter { textInputRoles.contains(roles[$0]) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(roles[$0]) })
+        hidden.formUnion(roles.indices.filter { mayContainInput(roles[$0]) })
     }
     guard boxes.count >= 4 else { return hidden }
     if boxes.contains(where: { $0.1 == nil }) {
@@ -1838,25 +1979,30 @@ private func redactedSiblings(_ roles: [String], labels: Set<Int>, boxes: [(Int,
     return hidden
 }
 
+private func mayContainInput(_ role: String) -> Bool {
+    // Both full and focused scans defer scroll-area classification to sensitiveSiblings.
+    role == "AXScrollArea" || role == "AXStaticText" || textInputRoles.contains(role) || inputWrappers.contains(role)
+}
+
 // Focused/local scans start below the window. Reconstruct the same classification
 // as a full scan, including labels adjacent to any enclosing group.
-func hasSensitiveContext(_ root: AXUIElement) -> Bool {
+func hasSensitiveContext(_ root: AXUIElement, values: AXValues = AXValues()) -> Bool {
     var cur = root, seen = AXSeen()
     for _ in 0..<64 {
         AXUIElementSetMessagingTimeout(cur, 0.15)
         guard seen.insert(cur), let role = str(cur, "AXRole") else { return true }
-        if AXIdentity(cur, role: role).secret { return true }
+        if AXIdentity(cur, role: role, values: values).secret { return true }
         if role == "AXWindow" || role == "AXApplication" { return false }
         guard let parent = axElement(attr(cur, "AXParent")) else { return true }
         AXUIElementSetMessagingTimeout(parent, 0.15)
-        if textInputRoles.contains(role) || ["AXStaticText","AXGroup","AXCell","AXUnknown"].contains(role) {
+        if mayContainInput(role) {
             var count: CFIndex = 0, raw: CFArray?
             guard AXUIElementGetAttributeValueCount(parent, "AXChildren" as CFString, &count) == .success,
                   count > 0, count <= 2500,
                   AXUIElementCopyAttributeValues(parent, "AXChildren" as CFString, 0, count, &raw) == .success,
                   let siblings = raw as? [AXUIElement], siblings.count == count,
                   let idx = siblings.firstIndex(where: { CFEqual($0,cur) }) else { return true }
-            if sensitiveSiblings(siblings, incomplete: false).contains(idx) { return true }
+            if sensitiveSiblings(siblings, incomplete: false, values: values).contains(idx) { return true }
         }
         cur = parent
     }
@@ -1935,6 +2081,15 @@ func sensitiveOCR(_ text: String) -> Bool {
     sensitive(text) || text.range(of: #"ap[l1|][_\s-]?key"#, options: [.regularExpression,.caseInsensitive]) != nil
 }
 
+// AX and Vision can expose a sensitive label and its value as separate boxes.
+func nearSensitive(_ r: CGRect, labels: [CGRect], masks: [CGRect]) -> Bool {
+    masks.contains { $0.intersects(r) } || labels.contains { label in
+        label.intersects(r) ||
+        (abs(label.midY-r.midY) <= max(label.height, r.height)*0.6 && r.minX >= label.minX && r.minX-label.maxX < 180) ||
+        (r.minY >= label.midY && r.minY-label.maxY < max(label.height, r.height)*1.5 && abs(label.minX-r.minX) < 48)
+    }
+}
+
 func readOCR(_ image: CGImage, _ bounds: CGRect, masks: [CGRect]) throws -> [Entry] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
@@ -1950,12 +2105,7 @@ func readOCR(_ image: CGImage, _ bounds: CGRect, masks: [CGRect]) throws -> [Ent
     }
     let labels = lines.filter { $0.3 }.map { $0.1 }
     return lines.map { text, r, confidence, _ in
-        // Vision can split a sensitive label and its value into distinct boxes.
-        let hidden = masks.contains { $0.intersects(r) } || labels.contains { label in
-            label.intersects(r) ||
-            (abs(label.midY-r.midY) <= max(label.height, r.height)*0.6 && r.minX >= label.minX && r.minX-label.maxX < 180) ||
-            (r.minY >= label.midY && r.minY-label.maxY < max(label.height, r.height)*1.5 && abs(label.minX-r.minX) < 48)
-        }
+        let hidden = nearSensitive(r, labels: labels, masks: masks)
         let name = hidden ? "••••" : cleanText(text)
         let signature = hidden ? name : Data(SHA256.hash(data: Data(text.utf8))).base64EncodedString()
         return Entry(confidence: confidence, el: nil, role: "OCR", name: name, signature: signature, parentPath: "", rect: r, press: false,
@@ -1978,7 +2128,7 @@ func writeMarks(_ image: CGImage, target: WindowTarget, entries: [Entry], masks:
     g.setFillColor(NSColor.black.cgColor)
     for mask in masks { g.fill(local(mask)) }
     g.setLineWidth(2)
-    for e in entries {
+    for e in entries where !e.captionOnly {
         guard let r = e.rect else { continue }
         let box = local(r)
         g.setStrokeColor(NSColor.systemBlue.cgColor); g.stroke(box)
@@ -1994,9 +2144,29 @@ struct Snapshot {
     let id = UUID().uuidString
     let session: String, pid: pid_t, birth: String, target: WindowTarget
     let scope: String, query: String, limit: Int, maxChars: Int
+    let captionMode: CaptionMode, indexable: Int, textsComplete: Bool, controlsComplete: Bool
     let entries: [Entry], reason: String?, source: String, observed: Bool, indexed: Bool
     let localRoot: AXUIElement?, inheritedSecret: Bool
     let containers: [ContainerCandidate]
+}
+
+// Charge the separator and newline together with the first text. A rejected
+// line never leaves an orphan separator, a partial ref or a half-printed value.
+private struct ObservationLines {
+    let limit: Int, maxChars: Int
+    private(set) var lines = [String]()
+    private(set) var count = 0, chars = 0, texts = 0
+    init(_ limit: Int, _ maxChars: Int) { self.limit = limit; self.maxChars = maxChars }
+    mutating func add(_ line: String, text: Bool) -> Bool {
+        let separator = text && texts == 0 ? "── 只读文本 ──\n" : ""
+        let cost = (count == 0 ? 0 : 1) + separator.count + line.count
+        guard count < limit, chars + cost <= maxChars else { return false }
+        lines.append(separator + line)
+        count += 1
+        chars += cost
+        if text { texts += 1 }
+        return true
+    }
 }
 
 struct DesktopTarget {
@@ -2173,8 +2343,8 @@ private final class ChangeWatcher {
     private var registrations: [(AXUIElement, CFString)] = []
     private var sources = AXSeen()
     private var latestEvent: TimeInterval?
-    private var noisyNames = Set<String>()
-    private var sampleCounts: [String: Int]?
+    private var idleEvents = [AXUIElement: Set<String>]()
+    private var sampling = false
     var evidence: Bool { latestEvent != nil }
     var available: Bool { observer != nil && !registrations.isEmpty }
     var actionTimedOut = false
@@ -2188,13 +2358,13 @@ private final class ChangeWatcher {
     }
 
     init(_ pid: pid_t, sources: [AXUIElement]) {
-        let callback: AXObserverCallback = { _, _, notification, ctx in
+        let callback: AXObserverCallback = { _, element, notification, ctx in
             guard let ctx = ctx else { return }
             let watcher = Unmanaged<ChangeWatcher>.fromOpaque(ctx).takeUnretainedValue()
             let name = notification as String
-            if watcher.sampleCounts != nil {
-                watcher.sampleCounts?[name, default: 0] += 1
-            } else if !watcher.noisyNames.contains(name) {
+            if watcher.sampling {
+                watcher.idleEvents[element, default: []].insert(name)
+            } else if watcher.idleEvents[element]?.contains(name) != true {
                 watcher.latestEvent = ProcessInfo.processInfo.systemUptime
             }
         }
@@ -2219,10 +2389,10 @@ private final class ChangeWatcher {
 
     func prepare() {
         if !registrations.isEmpty {
-            sampleCounts = [:]
+            idleEvents.removeAll()
+            sampling = true
             CFRunLoopRunInMode(.defaultMode, 0.020, false)
-            noisyNames = Set((sampleCounts ?? [:]).filter { $0.value > 1 }.keys)
-            sampleCounts = nil
+            sampling = false
         }
         latestEvent = nil
     }
@@ -2550,6 +2720,7 @@ final class DesktopService {
     func handle(_ q: JSON) throws -> JSON {
         let op = q["op"] as? String ?? "", session = q["session"] as? String ?? "cli"
         if op == "status" || op == "hello" { return engineStatus() }
+        if op == "observe" { _ = try CaptionMode(q["captions"]) }
         let input = op == "input" ? try InputCommand(q) : nil
         if ["act","input","menu"].contains(op) {
             guard q["settleMs"] == nil || jsonInt(q["settleMs"]) != nil,
@@ -2622,7 +2793,9 @@ final class DesktopService {
         var used = Set<String>()
         return list.map { entry in
             var e = entry
-            let candidates = (groups[e.signature] ?? []).filter { !used.contains($0.ref) && ($0.el == nil) == (e.el == nil) }
+            let candidates = (groups[e.signature] ?? []).filter {
+                !used.contains($0.ref) && ($0.el == nil) == (e.el == nil) && $0.captionOnly == e.captionOnly
+            }
             let exact = candidates.first { other in
                 guard let a = other.el, let b = e.el else { return false }
                 return CFEqual(a,b)
@@ -2641,6 +2814,7 @@ final class DesktopService {
 
     private func observe(_ q: JSON, _ t: DesktopTarget, _ session: String, explicit: Bool, branch: AXBranch? = nil, receiptBase: Snapshot? = nil) throws -> JSON {
         let mode = q["mode"] as? String ?? "ax", scope = q["scope"] as? String ?? "window"
+        let captionMode = try CaptionMode(q["captions"])
         guard ["ax","marks"].contains(mode) else { throw ServiceError("INVALID_REQUEST", "mode 只支持 ax、marks") }
         let limit = min(200, max(1, q["limit"] as? Int ?? 60)), maxChars = min(16000, max(1, q["maxChars"] as? Int ?? 4000))
         let query = q["query"] as? String ?? ""
@@ -2667,11 +2841,21 @@ final class DesktopService {
             .filter { distinct.insert($0.ref).inserted }
         let since = q["since"] as? String
         let base = since != nil && receiptBase?.id == since && receiptBase.map(same) == true ? receiptBase :
-            snapshots.last { same($0) && $0.query == query && ($0.id == since || (since == "latest" && $0.observed)) }
+            snapshots.last { same($0) && $0.query == query && ($0.id == since || (since == "latest" && $0.observed && $0.captionMode == captionMode)) }
         if since != nil && base == nil && since != "latest" { throw ServiceError("STALE_REF", "差异快照已失效或观察范围不同") }
         let finder = NSRunningApplication(processIdentifier: t.pid)?.bundleIdentifier == "com.apple.finder"
-        var scan = WindowScan(root: local?.el ?? scopeRoot, target: t.window, menu: scope == "menu", finder: finder, branch: local, includeCaptions: q["captions"] as? Bool == true)
+        var scan = WindowScan(root: local?.el ?? scopeRoot, target: t.window, menu: scope == "menu", finder: finder, branch: local, captionMode: captionMode)
         let masksComplete = scopeRoot != nil && scan.partial == nil
+        let scoped = scope != "window" || local != nil
+        let prior = base ?? receiptBase
+        // A label outside the subtree can protect either a current caption or a
+        // former one about to be printed in a deletion. Share this walk with marks.
+        let visibleCaption: (Entry) -> Bool = { $0.captionOnly && !$0.secret }
+        let checkWindow = scoped && captionMode == .auto && masksComplete &&
+            (scan.entries.contains(where: visibleCaption) || prior?.entries.contains(where: visibleCaption) == true)
+        let fullScan = checkWindow || (scoped && mode == "marks")
+            ? WindowScan(root: t.root, target: t.window, menu: false, finder: false, captionMode: .none) : nil
+        let textsBlocked = captionMode == .auto && (!masksComplete || fullScan?.partial != nil)
         var hint = "", source = "ax"
         if mode == "ax", scope == "window", local == nil, explicit, q["axOnly"] as? Bool != true, scan.sparse {
             if !masksComplete {
@@ -2680,75 +2864,117 @@ final class DesktopService {
                 do {
                     let img = try windowPixels(pid: t.pid, target: t.window)
                     let ocr = try readOCR(img, t.window.rect, masks: scan.masks)
-                    if !ocr.isEmpty { source = scan.entries.isEmpty ? "ocr" : "ax+ocr"; scan.entries += ocr }
+                    if !ocr.isEmpty { source = scan.entries.contains { !$0.captionOnly } ? "ax+ocr" : "ocr"; scan.entries += ocr }
                 } catch { hint = String(describing: error) }
             } else { hint = "此窗口无障碍元素极少。开启屏幕录制权限并重启 DSH 后可自动 OCR 补盲。" }
         }
         if let base = base, base.source != source { scan.partial = scan.partial ?? "sourceChanged" }
-        var entries: [Entry] = [], size = 0
-        let filtered = scan.entries.filter { query.isEmpty || ($0.name + " " + $0.role + " " + $0.parentPath).localizedCaseInsensitiveContains(query) }
+        let controls = scan.entries.filter { !$0.captionOnly && $0.matches(query) }
+        let texts = scan.entries.filter {
+            $0.captionOnly && !textsBlocked && $0.eligibleText(captionMode, searching: !query.isEmpty) &&
+                (!checkWindow || fullScan?.blocksCaption($0.rect) != true) && $0.matches(query)
+        }
         let indexed = explicit && since == nil
-        let numbered = assign(Array(filtered.prefix(limit)), from: history)
-        if filtered.count > limit { scan.partial = "limit" }
-        for (i, e) in numbered.enumerated() {
-            let length = e.line.count + (indexed ? " index=\(i+1)".count : 0) + 1
-            if size + length > maxChars { scan.partial = "maxChars"; break }
-            entries.append(e); size += length
+        var page = ObservationLines(limit, maxChars)
+        var entries = [Entry]()
+        for e in assign(Array(controls.prefix(limit)), from: history) {
+            guard page.add(e.line + (indexed ? " index=\(page.count+1)" : ""), text: false) else { break }
+            entries.append(e)
         }
-        var diff: [String] = []
-        var suppressed = false
-        if let base = base {
-            let compared = base.entries.filter { e in
-                (!e.captionOnly || q["captions"] as? Bool == true) && (local.map { e.inside($0.el) } ?? true)
-            }
-            let old = Dictionary(uniqueKeysWithValues: compared.map { ($0.ref, $0.line) })
+        let controlsListed = entries.count
+        if controlsListed < controls.count {
+            scan.partial = scan.partial ?? (controlsListed == limit ? "limit" : "maxChars")
+        }
+        let controlsComplete = scan.partial == nil
+        let textCap = captionMode == .auto && query.isEmpty ? max(8, limit/3) : limit
+        let textLimit = controlsListed < controls.count ? 0 : min(limit - controlsListed, textCap)
+        for e in assign(Array(texts.prefix(textLimit)), from: history) {
+            guard page.add(e.line, text: true) else { break }
+            entries.append(e)
+        }
+        let textsComplete = masksComplete && !textsBlocked && page.texts == texts.count
+        var changes = ObservationLines(limit, maxChars)
+        var suppressed = false, textSuppressed = false, controlDiff = false, omittedChanges = 0
+        // Full receipts need the same control-only comparison as diff receipts.
+        if let prior = prior, same(prior) {
+            let old = Dictionary(uniqueKeysWithValues: prior.entries.map { ($0.ref, $0.line) })
             let refs = Set(entries.map(\.ref))
+            var controlChanges = [String](), textChanges = [String]()
+            let comparableTexts = prior.captionMode == captionMode && prior.source == source
+            textSuppressed = !comparableTexts || !prior.textsComplete || !textsComplete || textsBlocked
             for e in entries where old[e.ref] != e.line {
-                // No prior information about entries outside a local or truncated baseline.
-                if old[e.ref] == nil && (base.reason != nil || base.localRoot.map { !e.inside($0) } == true) { suppressed = true; continue }
-                diff.append((old[e.ref] == nil ? "[+] " : "[~] ") + e.line)
+                if old[e.ref] == nil {
+                    if e.captionOnly && (!comparableTexts || !prior.textsComplete) { continue }
+                    if !e.captionOnly && !prior.controlsComplete { suppressed = true; continue }
+                }
+                let line = (old[e.ref] == nil ? "[+] " : "[~] ") + e.line
+                if e.captionOnly { textChanges.append(line) } else { controlChanges.append(line) }
             }
-            for e in compared where !refs.contains(e.ref) {
-                // A relabelled secret can receive a new ref; its old value must not reappear as a deletion.
-                if !e.secret, let previous = e.el, scan.entries.contains(where: { entry in
-                    entry.secret && entry.el.map { CFEqual($0,previous) } == true
+            for e in prior.entries where !refs.contains(e.ref) {
+                if e.captionOnly && (!comparableTexts || !textsComplete) { continue }
+                if !e.captionOnly && !controlsComplete { suppressed = true; continue }
+                // A relabelled or newly masked value must never reappear as a deletion,
+                // even if the application replaced the AX object at the same position.
+                if !e.secret, scan.blocksDeletion(e) || (checkWindow && fullScan?.blocksDeletion(e) == true) { continue }
+                if let previous = e.el, scan.entries.contains(where: { entry in
+                    (entry.secret || e.captionOnly) && equalElements(entry.el, previous)
                 }) { continue }
-                if scan.partial != nil { suppressed = true }
-                else { diff.append("[-] " + e.line) }
+                if e.captionOnly { textChanges.append("[-] " + e.line) } else { controlChanges.append("[-] " + e.line) }
+            }
+            controlDiff = !controlChanges.isEmpty
+            if base != nil {
+                var controlsTruncated = false
+                for line in controlChanges {
+                    if !changes.add(line, text: false) {
+                        controlsTruncated = true
+                        scan.partial = scan.partial ?? (changes.count == limit ? "limit" : "maxChars")
+                        break
+                    }
+                }
+                if !controlsTruncated {
+                    for line in textChanges.prefix(textCap) {
+                        guard changes.add(line, text: true) else { break }
+                    }
+                }
+                omittedChanges = textChanges.count - changes.texts
             }
         }
-        if diff.count > limit { diff = Array(diff.prefix(limit)); scan.partial = scan.partial ?? "limit" }
-        if diff.joined(separator: "\n").count > maxChars { scan.partial = scan.partial ?? "maxChars" }
         var containers: [ContainerCandidate] = []
         if scope == "window", ["time","nodes","limit","maxChars"].contains(scan.partial ?? "") {
-            for omitted in filtered.dropFirst(entries.count) { ContainerCandidate.countUnread(1, from: omitted.parent) }
+            for omitted in controls.dropFirst(controlsListed) { ContainerCandidate.countUnread(1, from: omitted.parent) }
+            for omitted in texts.dropFirst(page.texts) { ContainerCandidate.countUnread(1, from: omitted.parent) }
             containers = Array(scan.containers.enumerated().filter { $0.element.unread > 0 }
                 .sorted { a, b in a.element.unread == b.element.unread ? a.offset > b.offset : a.element.unread > b.element.unread }
                 .prefix(6).map(\.element))
             for c in containers { serial += 1; c.ref = "r\(serial)" }
         }
         let snapshot = Snapshot(session: session, pid: t.pid, birth: t.birth, target: t.window, scope: scope, query: query,
-                                limit: limit, maxChars: maxChars, entries: entries, reason: scan.partial, source: source, observed: explicit, indexed: indexed, localRoot: localRoot, inheritedSecret: local?.inheritedSecret ?? false, containers: containers)
+                                limit: limit, maxChars: maxChars, captionMode: captionMode, indexable: controlsListed,
+                                textsComplete: textsComplete, controlsComplete: controlsComplete,
+                                entries: entries, reason: scan.partial, source: source, observed: explicit, indexed: indexed,
+                                localRoot: localRoot, inheritedSecret: local?.inheritedSecret ?? false, containers: containers)
         if mode == "marks" {
             guard let out = q["out"] as? String else { throw ServiceError("INVALID_REQUEST", "marks 需要 PNG 输出路径") }
             let markMasks: [CGRect]
-            if scope == "window" && local == nil {
-                guard masksComplete else { throw ServiceError("AX_INCOMPLETE", "无障碍扫描未完整完成，已拒绝生成标注图以保护敏感字段") }
-                markMasks = scan.masks
-            } else {
-                guard let fullRoot = t.root else { throw ServiceError("AX_INCOMPLETE", "无法匹配整窗无障碍树，已拒绝生成标注图以保护敏感字段") }
-                let fullScan = WindowScan(root: fullRoot, target: t.window, menu: false, finder: false)
+            if let fullScan = fullScan {
                 guard fullScan.partial == nil else { throw ServiceError("AX_INCOMPLETE", "整窗无障碍扫描未完整完成，已拒绝生成标注图以保护敏感字段") }
                 markMasks = fullScan.masks
+            } else {
+                guard masksComplete else { throw ServiceError("AX_INCOMPLETE", "无障碍扫描未完整完成，已拒绝生成标注图以保护敏感字段") }
+                markMasks = scan.masks
             }
             try writeMarks(windowPixels(pid: t.pid, target: t.window), target: t.window, entries: entries, masks: markMasks, out: out)
         }
         snapshots.append(snapshot)
         if snapshots.count > 32 { snapshots.removeFirst() }
-        let emptyDiff = suppressed || base?.reason != nil || scan.partial != nil
-            ? "（已比较范围内无变化；结果被截断，新增/消失元素未完整列出）" : "（无元素变化）"
-        let body = base == nil ? entries.enumerated().map { $0.element.line + (indexed ? " index=\($0.offset+1)" : "") }
-                               : (diff.isEmpty ? [emptyDiff] : diff)
+        let emptyDiff: String
+        if suppressed || base?.reason != nil || scan.partial != nil {
+            emptyDiff = "（已比较范围内无变化；结果被截断，新增/消失元素未完整列出）"
+        } else if textSuppressed {
+            emptyDiff = "（已比较范围内无变化；部分只读文本未纳入比较）"
+        } else { emptyDiff = "（无元素变化）" }
+        let noChanges = changes.lines.isEmpty && omittedChanges == 0 && emptyDiff.count <= maxChars
+        let body = base == nil ? page.lines : (noChanges ? [emptyDiff] : changes.lines)
         var header = "pid=\(t.pid) windowId=\(t.window.id) snapshotId=\(snapshot.id) source=\(source)"
         let title = t.title
         if !title.isEmpty {
@@ -2758,10 +2984,19 @@ final class DesktopService {
         if let ref = q["rootRef"] as? String { header += " rootRef=\(ref)" }
         if !t.others.isEmpty { header += " otherWindowIds=\(t.others)" }
         if let reason = scan.partial { header += " partial=\(reason)" }
+        if textsBlocked { header += " texts=blocked" }
+        else if captionMode != .none {
+            if omittedChanges > 0 && page.texts == texts.count {
+                header += " texts=\(changes.texts)/\(changes.texts + omittedChanges)"
+            } else { header += " texts=\(page.texts)/\(texts.count)" }
+            if page.texts < texts.count || omittedChanges > 0 {
+                header += "\n部分只读文本已省略，可用 query、captions:true 或 rootRef 查看"
+            }
+        }
         if !hint.isEmpty { header += "\n" + hint }
         var result: JSON = ["snapshotId": snapshot.id, "windowId": t.window.id, "otherWindowIds": t.others,
                             "source": source, "partial": scan.partial != nil, "refs": entries.map(\.ref),
-                            "text": header + "\n" + body.joined(separator: "\n").prefix(maxChars)]
+                            "controlDiff": controlDiff, "text": header + "\n" + body.joined(separator: "\n")]
         if !containers.isEmpty {
             result["containerRefs"] = containers.map(\.ref)
             let lines = containers.map { "[\($0.ref)] \($0.role) «\($0.name.prefix(60))» unread≈\($0.unread)" + ($0.path.isEmpty ? "" : " in " + $0.path.prefix(60)) }
@@ -2806,7 +3041,7 @@ final class DesktopService {
             }
         }
         if let reason = scan.partial { result["truncatedReason"] = reason }
-        if base != nil { result["diff"] = String(body.joined(separator: "\n").prefix(maxChars)) }
+        if base != nil { result["diff"] = body.joined(separator: "\n") }
         return result
     }
 
@@ -2876,11 +3111,12 @@ final class DesktopService {
                   s.target.id == t.window.id else { throw stale }
             let e: Entry?
             if let raw = q["index"] {
-                guard s.indexed, let index = raw as? Int, index > 0, index <= s.entries.count else { throw stale }
+                guard s.indexed, let index = jsonInt(raw), index > 0, index <= s.indexable else { throw stale }
                 e = s.entries[index-1]
             }
             else { e = s.entries.first { $0.ref == q["ref"] as? String } }
             guard let e = e else { throw stale }
+            guard !e.captionOnly else { throw ServiceError("INVALID_REQUEST", "只读文本只能观察或等待，不能操作") }
             guard q["global"] as? Bool != true else { throw ServiceError("INVALID_REQUEST", "global 仅适用于坐标点击") }
             if let el = e.el {
                 AXUIElementSetMessagingTimeout(el, 1.5)
@@ -2894,7 +3130,7 @@ final class DesktopService {
                     if e.role == "AXMenuItem" || e.role == "AXMenuBarItem" || s.scope == "menu" {
                         try guardMenuItem(el, app: t.app, pid: t.pid, allow: jsonBool(q["allowSystemShortcut"]) == true)
                     }
-                    try self.perform(action, el, t, q, root: root, signature: e.signature, secret: e.secret, watcher: watcher)
+                    try self.perform(action, el, t, q, root: root, entry: e, watcher: watcher)
                 }
             }
             guard action == "press", !e.secret, let old = e.rect, sameFrame(s.target.rect, t.window.rect),
@@ -2945,20 +3181,25 @@ final class DesktopService {
         guard postClick(pid: t.pid, at: point, global: global, window: current) else { throw ServiceError("ACTION_FAILED", "点击投递失败") }
     }
 
-    private func perform(_ action: String, _ el: AXUIElement, _ t: DesktopTarget, _ q: JSON, root: AXUIElement, signature: String, secret: Bool, watcher: ChangeWatcher) throws {
+    private func perform(_ action: String, _ el: AXUIElement, _ t: DesktopTarget, _ q: JSON, root: AXUIElement, entry: Entry, watcher: ChangeWatcher) throws {
         AXUIElementSetMessagingTimeout(el, 1.5)
         let verbs = ["press":"AXPress", "showMenu":"AXShowMenu", "increment":"AXIncrement", "decrement":"AXDecrement"]
         guard verbs[action] != nil || action == "focus" || action == "setValue" else { throw ServiceError("INVALID_REQUEST", "未知元素动作") }
         if action == "setValue", !(q["value"] is String) { throw ServiceError("INVALID_REQUEST", "填值需要 value") }
         var cap: CFArray?
         _ = AXUIElementCopyActionNames(el, &cap)
+        if entry.role == "AXStaticText" {
+            let available = verbs[action].map { (cap as? [String])?.contains($0) == true }
+                ?? writable(el, action == "focus" ? "AXFocused" : "AXValue")
+            guard available else { throw ServiceError("STALE_REF", "静态文本已不支持该动作，请重新观察") }
+        }
         if (cap as? [String])?.contains("AXScrollToVisible") == true { AXUIElementPerformAction(el, "AXScrollToVisible" as CFString) }
-        if action == "setValue" { try fill(el, t, q["value"] as! String, secret: secret, watcher: watcher); return }
+        if action == "setValue" { try fill(el, t, q["value"] as! String, secret: entry.secret, watcher: watcher); return }
         let result: AXError
         if action == "focus" { result = AXUIElementSetAttributeValue(el, "AXFocused" as CFString, kCFBooleanTrue) }
         else { result = AXUIElementPerformAction(el, verbs[action]! as CFString) }
-        if result == .actionUnsupported, action == "press", q["axOnly"] as? Bool != true, let r = frame(el) {
-            guard verifiedMember(el, of: root), AXIdentity(el).signature == signature else { throw ServiceError("STALE_REF","控件已变化") }
+        if result == .actionUnsupported, action == "press", entry.role != "AXStaticText", q["axOnly"] as? Bool != true, let r = frame(el) {
+            guard verifiedMember(el, of: root), AXIdentity(el).signature == entry.signature else { throw ServiceError("STALE_REF","控件已变化") }
             try click(CGPoint(x: r.midX, y: r.midY), t, q, enabledRef: attr(el, "AXEnabled") as? Bool == true); return
         }
         if result == .cannotComplete { watcher.actionTimedOut = true; return }
@@ -3017,6 +3258,7 @@ final class DesktopService {
         var read: JSON = ["scope": previous?.scope ?? "window"]
         if let s = previous {
             read["query"] = s.query; read["limit"] = s.limit; read["maxChars"] = s.maxChars
+            read["captions"] = s.captionMode.flag
         }
         let local = mode == "diff" ? branch ?? previous?.localRoot.map { AXBranch($0, parent: nil, path: "", inheritedSecret: previous?.inheritedSecret ?? false) } : nil
         var baseline: Snapshot?
@@ -3110,16 +3352,7 @@ final class DesktopService {
                 guard refreshed.birth == birth else { throw ServiceError("STALE_REF", "进程已退出") }
                 if mode == "diff" { read["since"] = baseline?.id }
                 result = try observe(read, refreshed, session, explicit: false, branch: local, receiptBase: baseline)
-                if let old = baseline, let new = snapshots.last, old.id != new.id {
-                    if mode == "diff", let diff = result["diff"] as? String {
-                        hasDiff = diff.split(separator: "\n").contains { $0.hasPrefix("[+] ") || $0.hasPrefix("[~] ") || $0.hasPrefix("[-] ") }
-                    } else {
-                        let oldLines = Dictionary(uniqueKeysWithValues: old.entries.map { ($0.ref, $0.line) })
-                        let newRefs = Set(new.entries.map(\.ref))
-                        hasDiff = new.entries.contains { e in oldLines[e.ref].map { $0 != e.line } ?? (old.reason == nil) } ||
-                            (new.reason == nil && old.entries.contains { !newRefs.contains($0.ref) })
-                    }
-                }
+                hasDiff = result.removeValue(forKey: "controlDiff") as? Bool == true
                 if let text = result["text"] as? String { readText.append(text) }
             } catch {
                 result["readError"] = (error as? ServiceError)?.code ?? "READ_FAILED"
@@ -3376,6 +3609,10 @@ extension DesktopService {
         }
         var brief = "尚无匹配窗口"
         var watched: AXUIElement?
+        var incompleteReason: String?, hadCompleteScan = false
+        func timeout() -> ServiceError {
+            ServiceError(incompleteReason != nil && !hadCompleteScan ? "AX_INCOMPLETE" : "WAIT_TIMEOUT", brief)
+        }
         func check() throws {
             try checkDesktopAccess()
             if CancelSignal.requested != 0 { throw ServiceError("ENGINE_ABORTED","等待已取消") }
@@ -3414,12 +3651,12 @@ extension DesktopService {
                 }
                 boundID = w.target.id
                 let target = try DesktopTarget(["pid": n, "windowId": Int(w.target.id)])
-                let scan = WindowScan(root: target.root, target: target.window, menu: false, finder: false, includeCaptions: true,
+                let scan = WindowScan(root: target.root, target: target.window, menu: false, finder: false, captionMode: .all,
                                       until: scanDeadline)
                 let hit = scan.entries.first { e in
                     guard !e.secret else { return false }
                     if scan.partial != nil && (textInputRoles.contains(e.role) || e.role == "AXStaticText") { return false }
-                    let fields = [e.name, e.role] + e.state.filter { $0.hasPrefix("value=") }.map { String($0.dropFirst(6)) }
+                    let fields = [e.name, e.role, e.safeValue ?? ""]
                     guard fields.contains(where: { $0.localizedCaseInsensitiveContains(needle) }), let el = e.el else { return false }
                     return !hasSensitiveContext(el)
                 }
@@ -3427,31 +3664,56 @@ extension DesktopService {
                 guard (hit != nil) != gone, !gone || scan.partial == nil else { return nil }
                 matched = w; note = gone ? "文字已消失" : "已找到 \(hit!.role) «\(hit!.name)»"
             case .state(let ref, let state):
-                if state["value"] != nil, snapshot?.entries.contains(where: { $0.ref == ref && $0.secret }) == true {
+                if state["value"] != nil, snapshot?.entries.contains(where: { $0.ref == ref && !$0.captionOnly && $0.secret }) == true {
                     throw ServiceError("SENSITIVE_VALUE", "敏感元素不支持等待 value")
                 }
                 guard let s = snapshot, s.birth == birth, s.pid == pid, let w = scoped.first, s.target.id == w.target.id,
                       let e = s.entries.first(where: { $0.ref == ref }), let el = e.el,
                       let target = try? DesktopTarget(["pid": n, "windowId": Int(w.target.id)]),
-                      let root = try? target.scopeRoot(s.scope), verifiedMember(el, of: root),
-                      AXIdentity(el).signature == e.signature else {
+                      let root = try? target.scopeRoot(s.scope), verifiedMember(el, of: root) else {
                     guard gone else { throw ServiceError("STALE_REF","目标已变化，请重新观察") }
                     matched = scoped.first
                     note = "引用已消失"
                     break
                 }
                 watched = el
-                if state["value"] != nil && (e.secret || AXIdentity(el).secret || hasSensitiveContext(el)) {
-                    throw ServiceError("SENSITIVE_VALUE", "敏感元素不支持等待 value")
+                let values = AXValues(), identity = AXIdentity(el, values: values)
+                if state["value"] != nil {
+                    let denied = ServiceError("SENSITIVE_VALUE", "敏感元素不支持等待 value")
+                    if e.captionOnly {
+                        // Labels can move or become sensitive after observe, including for gone=true.
+                        let scan = WindowScan(root: target.root, target: target.window, menu: false, finder: false,
+                                              captionMode: .all, until: scanDeadline, values: values)
+                        if let reason = scan.partial {
+                            incompleteReason = reason
+                            brief += "，无法确认只读文本安全性（\(reason)）"
+                            return nil
+                        }
+                        hadCompleteScan = true
+                        guard let current = scan.entries.first(where: { equalElements($0.el, el) }) else {
+                            guard gone else { return nil }
+                            matched = w; note = "引用已消失"
+                            break
+                        }
+                        if current.secret || (s.captionMode == .auto && scan.blocksCaption(current.rect)) { throw denied }
+                    }
+                    guard !identity.sensitiveValue, !hasSensitiveContext(el, values: values) else { throw denied }
+                }
+                guard identity.signature == e.signature else {
+                    guard gone else { throw ServiceError("STALE_REF","目标已变化，请重新观察") }
+                    matched = scoped.first
+                    note = "引用已消失"
+                    break
                 }
                 let keys = ["checked":"AXValue","enabled":"AXEnabled","focused":"AXFocused","expanded":"AXExpanded",
                             "selected":"AXSelected","value":"AXValue"]
                 var equal = true
                 for (key, expected) in state {
-                    guard let actual = attr(el, keys[key]!) else { return nil }
+                    let attribute = keys[key]!
+                    guard let actual = attribute == "AXValue" ? values.read(el).1 : attr(el, attribute) else { return nil }
                     if key == "checked", !["AXCheckBox","AXRadioButton","AXSwitch"].contains(e.role) { return nil }
                     if key != "value", let flag = actual as? NSNumber { equal = equal && flag.boolValue == jsonBool(expected) }
-                    else if let a = actual as? String, let b = expected as? String { equal = equal && a == b }
+                    else if let a = actual as? String, let b = expected as? String { equal = equal && stripBidi(a) == stripBidi(b) }
                     else if let a = actual as? NSNumber, let b = expected as? NSNumber { equal = equal && a == b }
                     else { equal = false }
                 }
@@ -3484,7 +3746,7 @@ extension DesktopService {
             return r
         }
         if let match = try evaluate(deadline > start ? deadline : .infinity) { return try receipt(match, "immediate") }
-        guard deadline > start else { throw ServiceError("WAIT_TIMEOUT", brief) }
+        guard deadline > start else { throw timeout() }
         let app = AXUIElementCreateApplication(pid), flags = WaitNotifications()
         AXUIElementSetMessagingTimeout(app, 0.15)
         let loop = CFRunLoopGetCurrent()
@@ -3539,6 +3801,6 @@ extension DesktopService {
             if slice == 0 { Thread.sleep(forTimeInterval: max(0, deadline-clock())) }
         } while true
         try check()
-        throw ServiceError("WAIT_TIMEOUT", brief)
+        throw timeout()
     }
 }
