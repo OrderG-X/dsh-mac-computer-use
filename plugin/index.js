@@ -6,7 +6,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
-  batchParams, checkDrill, FINDER_TRASH_BLOCKED, isFinderTrashCandidate, rejectNul, runBatch, shortcutBlockedError, validate, waitParams,
+  batchParams, checkObserve, FINDER_TRASH_BLOCKED, isFinderTrashCandidate, observeRequest, rejectNul, runBatch, shortcutBlockedError, validate, waitParams,
 } from './workflows.js'
 import { engineClient } from './engine-client.js'
 import { findBin, INSTALL_CMD, INSTALL_HINT, OVERLAY, FIFO, fifoOpen, overlayRunning, recordOverlayPid, clearOverlayPid, readConfig } from './setup.js'
@@ -571,10 +571,11 @@ export function apply(ctx, config) {
     }),
     defineTool({
       name: 'desktop_observe',
-      description: '默认以纯文字返回控件的 ref、名称和状态。仅 marks 附带蓝框标注图。可指定窗口、焦点或菜单。窗口中可交互控件少于三个且已授权录屏时，自动用 OCR 补充文字。',
+      description: '默认先列控件，再列独立只读文本。readonly=true 的 ref 可等待，不能点击或填写。仅 marks 附带蓝框标注图。可指定窗口、焦点或菜单。窗口中可交互控件少于三个且已授权录屏时，自动用 OCR 补充文字。',
       parameters: {
         pid: pidParam, windowId: windowParam, scope: { type: 'string', enum: ['window','focused','menu'] },
         mode: { type: 'string', enum: ['ax','marks'] }, query: { type: 'string' },
+        captions: { type: 'boolean', description: '省略=控件优先+预算内独立只读文本；true=全部静态文本；false=仅控件' },
         diff: { description: 'true 与上次比较，或提供 snapshotId', oneOf: [{ type: 'boolean' }, { type: 'string' }] },
         limit: { type: 'integer', description: '默认 60，最多 200' }, maxChars: { type: 'integer', description: '默认 4000，最多 16000' },
         rootRef: { type: 'string', description: '截断观察列出的容器 ref（如 r12），从该容器内部局部下钻' },
@@ -584,12 +585,14 @@ export function apply(ctx, config) {
       presentCall: present('Desktop observe'),
       async execute(args, exec) {
         const { pid, windowId, scope, query, diff, mode = 'ax', rootRef, snapshotId } = args
-        checkDrill(args)
-        const q = { op: 'observe', pid, windowId, scope, query, mode, since: diff === true ? 'latest' : diff || undefined,
+        checkObserve(args)
+        const request = { op: 'observe', pid, windowId, scope, query, mode, since: diff === true ? 'latest' : diff || undefined,
           limit: positiveInt(args.limit, 'limit'), maxChars: positiveInt(args.maxChars, 'maxChars'), noCursor: !cursorOn(),
           ...(rootRef !== undefined ? { rootRef, ...(snapshotId !== undefined ? { snapshotId } : {}) } : {}) }
         // 旧引擎不认 rootRef，会整窗观察冒充下钻结果：缺 drill-v1 直接拒绝，零请求下发
         if (rootRef !== undefined) await requireFeature('drill-v1', exec?.signal)
+        const q = args.captions === undefined ? request :
+          observeRequest({ ...request, captions: args.captions }, await engineFeatures(exec?.signal))
         if (mode !== 'marks') return { text: (await client.request(q, exec)).text }
         const dir = privateDir(), out = path.join(dir, 'marks.png')
         try {
@@ -877,11 +880,12 @@ export function apply(ctx, config) {
       if (args.steps.some(s => s.op === 'observe' && s.rootRef !== undefined)) await requireFeature('drill-v1', signal)
       await requireFeature('batch-v1', signal)
       const features = await engineFeatures(signal)
+      const steps = args.steps.map(s => s.op === 'observe' ? observeRequest(s, features) : s)
       const input = features.has('input-v1'), verify = features.has('verify-v1')
       const settle = verify ? {settleMs:150} : {}
       return client.exclusive(exec, (request, live, connectionSignal) => {
         const actionSignal = signal ? AbortSignal.any([signal, connectionSignal]) : connectionSignal
-        return runBatch(args, request, async (s, send) => {
+        return runBatch({...args, steps}, request, async (s, send) => {
           live()
           const {op, pid, windowId} = s
           if (op === 'wait') return send(s)

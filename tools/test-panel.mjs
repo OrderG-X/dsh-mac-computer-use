@@ -56,8 +56,8 @@ test('设置路由要求宿主鉴权，读状态使用隔离的引擎和权限�
   }
 })
 
-test('引擎增强清单为 8 项，缺任何一项设置页都提示引擎可更新', async () => {
-  assert.deepEqual(ENGINE_FEATURES, ['window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1'])
+test('引擎增强清单为 9 项，缺任何一项设置页都提示引擎可更新', async () => {
+  assert.deepEqual(ENGINE_FEATURES, ['window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1', 'captions-v1'])
   if (process.platform !== 'darwin') return
   for (const missing of ENGINE_FEATURES) {
     process.env.DSH_TEST_FEATURES = '-' + missing
@@ -390,6 +390,7 @@ test('计算器演示执行真实分支：现有进程和不完整键盘零点�
       if (q.op === 'act') return {text:'done'}
       assert.equal(q.op,'observe')
       assert.equal(q.axOnly,true)
+      assert.equal(q.captions,true)
       return {snapshotId:'demo1',windowSize:{width:320,height:480},pixelScale:2,elements:17,textChars:317,
         buttons:(missing ? ['7','Add','8','8','='] : ['7','Add','8','=']).map((name,i)=>({name,ref:'r'+i})),displayRef:'r-display',showsFifteen:q.demoResult && (!q.demoButtons || stale),partial:!q.demoButtons && partial}
     }

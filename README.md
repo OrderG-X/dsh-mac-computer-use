@@ -33,7 +33,7 @@
 - `desktop_type` 和 `desktop_key` 的 `windowId` 须为该应用当前主窗；`desktop_type`、`desktop_key`、`desktop_scroll` 优先经由常驻服务执行并返回验证回执（`verification`、`delivery`、`activated` 及滚动位 `scroll`），旧引擎自动回退命令行。
 - 系统快捷键与菜单护栏默认拦截 `⌘Q`（含组合）、`⌥⌘⎋`、`⌘H`/`⌥⌘H`、Finder `⇧⌘⌫`、Apple 菜单及等价危险菜单项（报 `SYSTEM_SHORTCUT_BLOCKED`），显式传入 `allowSystemShortcut: true` 才放行；`⌘W`/`⌘M` 和常用编辑键照常放行。
 - 可交互 AX 元素少于三个时，`desktop_observe` 的窗口观察会在有录屏权限时读取该窗口的内存图像，通过 Apple Vision 返回 `[oN]` 文字和坐标。缺少权限时仍返回已有的 AX 内容和提示。显式 `mode: "marks"` 可生成附图。
-- `desktop_observe` 默认最多返回 60 个条目、4000 个正文字符，上限为 200 和 16000。遇到 `partial` 时会额外列出最多 6 个可下钻大容器，可用 `rootRef` + `snapshotId` 局部下钻（不污染整窗 `diff`，容器 ref 不可直接点击或等待）；也可按控件名称查询缩小范围。
+- `desktop_observe` 默认最多返回 60 个条目、4000 个正文字符，上限为 200 和 16000。默认（省略 `captions`）先完整列出可交互控件并编号，再在剩余预算内附带不与控件重合的独立只读 `AXStaticText` 读数（标记 `readonly=true`，无 `index=`，不可直接点击/填写，可用 `desktop_wait` 配合 `ref` 与 `state.value` 读值）；传 `captions: true` 返回全部静态文本，`captions: false` 仅返回控件。遇到 `partial` 时会额外列出最多 6 个可下钻大容器，可用 `rootRef` + `snapshotId` 局部下钻（不污染整窗 `diff`，容器 ref 不可直接点击或等待）；也可按名称或读数 `query` 搜索。
 - `desktop_windows` 传 `includeHidden: true` 可同时列出最小化/隐藏窗口（只读）并提示其他桌面空间数量；对最小化、隐藏或跨空间窗口执行操作会返回 `WINDOW_OFFSCREEN`。
 - `desktop_fill` 使用 `value` 替换文本，传 `clear: true` 可清空。受控输入框回滚时会返回 `text_mismatch` 提示，无法确认焦点或写入时返回错误。无障碍密码字段和疑似敏感字段显示为 `••••` 且仅按字符数验真，绝不输出明文；坐标点击命中禁用控件直接报 `DISABLED`。
 - 显式窗口截图只取该窗口。窗口关闭、最小化或无法单独捕获时，请重新列窗口。`desktop_screenshot` 可通过 `output` 保存 PNG。大图或连续截图超过附件额度时返回本地文件路径。临时 PNG 最多保留 12 张，闲置 15 分钟后自动清理。需要长期保存时请指定 `output`。

@@ -27,12 +27,14 @@ after(() => { if (shimDir) fs.rmSync(shimDir, { recursive:true, force:true }) })
 test('packaged binary supports protocol 2, request errors, status, winlist and EOF', { skip: !enabled }, () => {
   assert.equal(execFileSync(bin, ['version'], { encoding: 'utf8' }).trim(), '2')
   assert.deepEqual(execFileSync(bin, ['features'], { encoding: 'utf8' }).trim().split('\n'), [
-    'window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1',
+    'window-shot', 'serve-v3', 'wait-v1', 'batch-v1', 'input-v1', 'verify-v1', 'drill-v1', 'winstate-v1', 'captions-v1',
   ])
   for (const file of [bin,path.join(path.dirname(bin),'dsh-cursor-overlay')]) {
     assert.deepEqual(execFileSync('lipo',['-archs',file],{encoding:'utf8'}).trim().split(/\s+/).sort(),['arm64','x86_64'])
   }
   const status = JSON.parse(execFileSync(bin,['status']))
+  assert.equal(status.caps.length,9)
+  assert.ok(status.caps.includes('captions-v1'))
   const windows = spawnSync(bin,['winlist'],{encoding:'utf8'})
   if (status.sessionState === 'locked') assert.match(windows.stderr,/SESSION_LOCKED/)
   else assert.equal(windows.status,0,windows.stderr)
@@ -47,6 +49,98 @@ test('packaged binary supports protocol 2, request errors, status, winlist and E
 
 // Compile the production handler against restricted OS responses in a separate test binary.
 function restrictedEngine(dir) {
+  // Run the real collector, budgets and snapshot comparison with only AX I/O stubbed.
+  // Each line supplies the next tree and request, so CF identity survives value changes.
+  const captionTests = String.raw`
+extension DesktopService {
+    func testCaptions() {
+        serial = 1000 // Deterministic line lengths for character budget tests.
+        while let line = readLine() {
+            do {
+                var request = try JSONSerialization.jsonObject(with: Data(line.utf8)) as! JSON
+                CaptionTree.load(request.removeValue(forKey: "nodes") as! [JSON])
+                if let i = request["since"] as? Int { request["since"] = snapshots[i].id }
+                if let i = request["snapshotId"] as? Int { request["snapshotId"] = snapshots[i].id }
+                if let i = request["rootRef"] as? Int { request["rootRef"] = snapshots[i].containers.first?.ref }
+                request["pid"] = Int(getpid())
+                request["op"] = request["op"] ?? "observe"
+                request["noCursor"] = true
+                request["axOnly"] = true
+                var result = try handle(request)
+                result["maxReads"] = CaptionTree.reads.values.max() ?? 0
+                if request["inspect"] as? Bool == true {
+                    let target = try DesktopTarget(request)
+                    let scan = WindowScan(root: target.root, target: target.window, menu:false, finder:false)
+                    result["maskCount"] = scan.masks.count
+                    result["sparse"] = scan.sparse
+                }
+                print(jsonLine(result))
+            } catch let e as ServiceError { print(jsonLine(["code":e.code,"message":e.message])) }
+              catch { fail(String(describing:error)) }
+        }
+    }
+}
+`
+
+  const captionShim = String.raw`
+import AppKit
+import ApplicationServices
+enum CaptionTree {
+    static let active = CommandLine.arguments.dropFirst().first == "test-captions"
+    static var nodes = [pid_t:JSON](), reads = [pid_t:Int]()
+    static func load(_ rows: [JSON]) {
+        reads = [:]
+        nodes = Dictionary(uniqueKeysWithValues: rows.map { ($0["id"] as! pid_t, $0) })
+    }
+    static func id(_ el: AXUIElement) -> pid_t {
+        var pid: pid_t = 0
+        AXUIElementGetPid(el, &pid)
+        return pid
+    }
+    static func node(_ el: AXUIElement) -> JSON { nodes[id(el)]! }
+    static func children(_ el: AXUIElement) -> [pid_t] { node(el)["children"] as? [pid_t] ?? [] }
+    static func attribute(_ el: AXUIElement, _ key: String, _ out: UnsafeMutablePointer<CFTypeRef?>) -> AXError {
+        guard let row = nodes[id(el)] else { return .attributeUnsupported }
+        if row["unreadable"] as? String == key { return .cannotComplete }
+        switch key {
+        case "AXChildren":
+            out.pointee = children(el).map { AXUIElementCreateApplication($0) } as CFArray
+        case "AXPosition":
+            if row["noFrame"] as? Bool == true { return .noValue }
+            var p = CGPoint(x:row["x"] as? Int ?? 10, y:row["y"] as? Int ?? 10)
+            out.pointee = AXValueCreate(.cgPoint, &p)
+        case "AXSize":
+            var s = CGSize(width:80, height:20)
+            out.pointee = AXValueCreate(.cgSize, &s)
+        case "AXTitleUIElement", "AXParent":
+            guard let pid = row[key] as? pid_t else { return .attributeUnsupported }
+            out.pointee = AXUIElementCreateApplication(pid)
+        default:
+            if key == "AXValue" { reads[id(el),default:0] += 1 }
+            guard let value = row[key] else { return .attributeUnsupported }
+            out.pointee = value as AnyObject
+        }
+        return .success
+    }
+}
+func AXUIElementGetAttributeValueCount(_ el: AXUIElement, _ name: CFString, _ count: UnsafeMutablePointer<CFIndex>) -> AXError {
+    guard CaptionTree.active else { return ApplicationServices.AXUIElementGetAttributeValueCount(el, name, count) }
+    count.pointee = CaptionTree.node(el)["failure"] as? String == "nodes" ? 2501 : CaptionTree.children(el).count
+    return .success
+}
+func AXUIElementCopyAttributeValues(_ el: AXUIElement, _ name: CFString, _ offset: CFIndex, _ take: CFIndex,
+                                    _ items: UnsafeMutablePointer<CFArray?>) -> AXError {
+    guard CaptionTree.active else { return ApplicationServices.AXUIElementCopyAttributeValues(el, name, offset, take, items) }
+    items.pointee = CaptionTree.children(el).dropFirst(offset).prefix(take).map { AXUIElementCreateApplication($0) } as CFArray
+    return .success
+}
+func AXUIElementIsAttributeSettable(_ el: AXUIElement, _ name: CFString, _ value: UnsafeMutablePointer<DarwinBoolean>) -> AXError {
+    guard CaptionTree.active else { return ApplicationServices.AXUIElementIsAttributeSettable(el, name, value) }
+    value.pointee = false
+    return .success
+}
+`
+
   const main = path.join(dir, 'main.swift'), shim = path.join(dir, 'permissions.swift'), out = path.join(dir, 'restricted')
   // Exercise window ordering with synthetic WindowServer rows and no mouse event.
   const source = fs.readFileSync(path.join(root, 'tools/dsh-cu.swift'), 'utf8')
@@ -61,6 +155,20 @@ function restrictedEngine(dir) {
     }
 case "test-window-titles":
     for wantTitles in [false,true] { print(visibleWindows(titles:wantTitles).map(\\.title)) }
+case "test-captions":
+    DesktopService().testCaptions()
+case "test-watcher":
+    let timer = AXUIElementCreateApplication(5101), display = AXUIElementCreateApplication(5102)
+    let watcher = ChangeWatcher(getpid(), sources:[timer])
+    defer { watcher.close(removeNotifications:false) }
+    for (count, source, name) in [(1,timer,"AXValueChanged"), (2,display,"AXValueChanged"), (1,timer,"AXTitleChanged")] {
+        CFRunLoopPerformBlock(CFRunLoopGetCurrent(), CFRunLoopMode.defaultMode.rawValue) {
+            for _ in 0..<count { sendTestEvent(timer,"AXValueChanged") }
+        }
+        watcher.prepare()
+        sendTestEvent(source,name)
+        print(watcher.evidence)
+    }
 case "test-field-metadata":
     let identity = AXIdentity(AXUIElementCreateApplication(123),role:"AXTextField")
     print(identity.secret, identity.name)
@@ -121,11 +229,14 @@ case "test-secure-count":
     print(emptyVal?.count ?? -1, emptyVal?.exact ?? false)
 `
   // Pure geometry/label fixtures have no live desktop dependencies.
-  const pureTests = 'func runModelTest() -> Bool { switch cmd {\n' + extraCase + 'default: return false\n}; return true }\n'
-  fs.writeFileSync(main, source.replace('CancelSignal.install()', pureTests + 'if runModelTest() { exit(0) }\nCancelSignal.install()'))
-  fs.writeFileSync(shim, `import AppKit
+  const pureTests = captionTests + 'func runModelTest() -> Bool { switch cmd {\n' + extraCase + 'default: return false\n}; return true }\n'
+  fs.writeFileSync(main, source
+    .replace('if prepare { ChromiumAccessibility.prepare(app) }', 'if CaptionTree.active { return AXUIElementCreateApplication(5100) }\n    $&')
+    .replace('CancelSignal.install()', pureTests + 'if runModelTest() { exit(0) }\nCancelSignal.install()'))
+  fs.writeFileSync(shim, captionShim + `import AppKit
 import ApplicationServices
 func CGSessionCopyCurrentDictionary() -> CFDictionary? {
+    if CaptionTree.active { return ["CGSSessionScreenIsLocked":false] as CFDictionary }
     if ProcessInfo.processInfo.environment["DSH_TEST_LOCKED"] == "1" { return ["CGSSessionScreenIsLocked":true] as CFDictionary }
     // A denied-only test exercises the permission gate independently of the host lock.
     if ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] == "1" || ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" {
@@ -134,11 +245,18 @@ func CGSessionCopyCurrentDictionary() -> CFDictionary? {
     return CoreGraphics.CGSessionCopyCurrentDictionary()
 }
 func AXIsProcessTrusted() -> Bool {
+    if CaptionTree.active { return true }
     if ProcessInfo.processInfo.environment["DSH_TEST_DENIED"] == "1" { return false }
     return ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" || ApplicationServices.AXIsProcessTrusted()
 }
 func CGPreflightScreenCaptureAccess() -> Bool { false }
 func CGWindowListCopyWindowInfo(_ options: CGWindowListOption, _ id: CGWindowID) -> CFArray? {
+    if CaptionTree.active {
+        let window: JSON = [kCGWindowOwnerPID as String:getpid(), kCGWindowNumber as String:1,
+            kCGWindowLayer as String:0, kCGWindowName as String:"Fixture",
+            kCGWindowBounds as String:CGRect(x:0,y:0,width:1200,height:900).dictionaryRepresentation]
+        return [window] as CFArray
+    }
     if ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" { return [] as CFArray }
     if CommandLine.arguments.dropFirst().first == "test-window-titles" {
         let row: [String:Any] = [kCGWindowOwnerPID as String:pid_t(123),kCGWindowNumber as String:1234,
@@ -165,7 +283,17 @@ func CGWindowListCopyWindowInfo(_ options: CGWindowListOption, _ id: CGWindowID)
     let rows = CoreGraphics.CGWindowListCopyWindowInfo(options,id) as? [[String:Any]] ?? []
     return rows.map { row in row.filter { $0.key != kCGWindowName as String } } as CFArray
 }
+var testCallback: AXObserverCallback?
+var sendTestEvent: (AXUIElement,String) -> Void = { _,_ in fatalError("missing test registration") }
+func AXObserverCreate(_ pid: pid_t, _ callback: @escaping AXObserverCallback, _ observer: UnsafeMutablePointer<AXObserver?>) -> AXError {
+    if CommandLine.arguments.last == "test-watcher" { testCallback = callback }
+    return ApplicationServices.AXObserverCreate(pid,callback,observer)
+}
 func AXObserverAddNotification(_ observer: AXObserver, _ element: AXUIElement, _ name: CFString, _ info: UnsafeMutableRawPointer?) -> AXError {
+    if let callback = testCallback {
+        sendTestEvent = { source, event in callback(observer,source,event as CFString,info) }
+        return .success
+    }
     if let log = ProcessInfo.processInfo.environment["DSH_TEST_OBSERVER_LOG"] {
         observerEvent(log, "add", element)
         if !registeredForTest { Thread.sleep(forTimeInterval:0.55); registeredForTest = true }
@@ -206,6 +334,7 @@ func isProbe(_ el: AXUIElement) -> Bool {
 }
 func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ name: CFString, _ out: UnsafeMutablePointer<CFTypeRef?>) -> AXError {
     let testCmd = CommandLine.arguments.dropFirst().first
+    if testCmd == "test-captions" { return CaptionTree.attribute(el, name as String, out) }
     if ProcessInfo.processInfo.environment["DSH_TEST_NO_DESKTOP"] == "1" {
         var pid: pid_t = 0
         AXUIElementGetPid(el, &pid)
@@ -367,6 +496,11 @@ func AXUIElementCopyAttributeValue(_ el: AXUIElement, _ name: CFString, _ out: U
 }
 @discardableResult
 func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError {
+    if CaptionTree.active {
+        guard action as String == "AXPress", let changes = CaptionTree.node(el)["onPress"] as? [JSON] else { return .actionUnsupported }
+        for row in changes { CaptionTree.nodes[row["id"] as! pid_t] = row }
+        return .success
+    }
     if let log = ProcessInfo.processInfo.environment["DSH_TEST_MENU_LOG"],
        let file = FileHandle(forWritingAtPath:log) {
         file.seekToEndOfFile()
@@ -376,6 +510,17 @@ func AXUIElementPerformAction(_ el: AXUIElement, _ action: CFString) -> AXError 
     return ApplicationServices.AXUIElementPerformAction(el, action)
 }
 func AXUIElementCopyActionNames(_ el: AXUIElement, _ out: UnsafeMutablePointer<CFArray?>) -> AXError {
+    if CaptionTree.active {
+        let node = CaptionTree.node(el)
+        if node["failure"] as? String == "time" { ScanClock.deadline = 0 }
+        if node["failure"] as? String == "once" {
+            CaptionTree.nodes[CaptionTree.id(el)]?.removeValue(forKey:"failure")
+            return .cannotComplete
+        }
+        if node["failure"] as? String == "AX_UNAVAILABLE" { return .cannotComplete }
+        out.pointee = (node["actions"] as? [String] ?? []) as CFArray
+        return .success
+    }
     if ProcessInfo.processInfo.environment["DSH_TEST_TIMEOUT"] == "1", isProbe(el) { return .cannotComplete }
     return ApplicationServices.AXUIElementCopyActionNames(el, out)
 }
@@ -383,6 +528,305 @@ func AXUIElementCopyActionNames(_ el: AXUIElement, _ out: UnsafeMutablePointer<C
   execFileSync('swiftc', [main, shim, '-o', out])
   return out
 }
+
+function captionSamples(...requests) {
+  const input = requests.map(({rows, ...q}) => {
+    const children = rows.filter(r => !r.AXParent).map(r => r.id)
+    return JSON.stringify({nodes:[{id:5100, AXRole:'AXWindow', AXTitle:'Fixture', children}, ...rows.map(r => ({AXParent:5100,...r}))], ...q})
+  }).join('\n') + '\n'
+  return execFileSync(deniedBin, ['test-captions'], {input, encoding:'utf8'}).trim().split('\n').map(JSON.parse)
+}
+const caption = (id, AXValue, extra = {}) => ({id, AXRole:'AXStaticText', AXValue, ...extra})
+const button = (id, AXTitle, extra = {}) => ({id, AXRole:'AXButton', AXTitle, x:500, y:id % 700, ...extra})
+const indexedRows = r => r.text.split('\n').filter(line => / index=\d+$/.test(line))
+const readonlyRows = r => r.text.split('\n').filter(line => line.includes(' readonly=true'))
+
+test('AX shim: 300 earlier captions cannot displace controls, cut lines, or consume indices', {skip:!enabled}, () => {
+  const rows = [
+    ...Array.from({length:300}, (_, i) => caption(5200+i, 'Reading ' + i)),
+    ...Array.from({length:24}, (_, i) => button(5600+i, 'Button ' + i, {y:30*i})),
+  ]
+  const [auto, none, all, query, limited, small, smallNone, narrower] = captionSamples(
+    {rows,maxChars:16000}, {rows,captions:false,maxChars:16000}, {rows,captions:true,maxChars:16000},
+    {rows,query:'AXStaticText',maxChars:16000}, {rows,limit:30}, {rows,maxChars:75}, {rows,maxChars:75,captions:false},
+    {rows,limit:24,since:0})
+  assert.equal(auto.maxReads, 1)
+  assert.deepEqual(indexedRows(auto), indexedRows(none))
+  assert.deepEqual(indexedRows(all), indexedRows(none))
+  assert.equal(indexedRows(auto).length, 24)
+  indexedRows(auto).forEach((line, i) => assert.ok(line.endsWith(' index=' + (i+1))))
+  assert.equal(readonlyRows(none).length, 0)
+  for (const [result, count] of [[auto,20],[all,36],[query,60],[limited,6]]) {
+    assert.equal(result.partial, false, result.text)
+    assert.ok(result.text.includes('texts=' + count + '/300'))
+    assert.equal(readonlyRows(result).length, count)
+    assert.ok(readonlyRows(result).every(line => !line.includes('index=')))
+    assert.equal(result.text.match(/部分只读文本已省略/g)?.length, 1)
+  }
+  assert.equal(small.truncatedReason, 'maxChars')
+  assert.deepEqual(indexedRows(small), indexedRows(smallNone))
+  assert.deepEqual(indexedRows(small), indexedRows(auto).slice(0,1))
+  assert.equal(small.text.split('\n').at(-1), indexedRows(auto)[0])
+  assert.equal(narrower.partial, false)
+  assert.doesNotMatch(narrower.diff, /\[-\]/)
+  assert.equal(narrower.controlDiff, false)
+})
+
+test('AX shim: numeric zero, safe value search, bound labels, independent text and sensitive neighbours', {skip:!enabled}, () => {
+  const rows = [
+    caption(5201,0), caption(5202,'4,736',{AXDescription:'Display'}), caption(5203,undefined,{AXTitle:'Named only'}),
+    caption(5204,'  rESeT '), button(5205,'Reset',{AXTitleUIElement:5206}), caption(5206,'Bound label'),
+    button(5207,'Amount',{AXValue:'9,812'}), caption(5208,'验证码',{x:10,y:300}),
+    caption(5209,'Hidden sibling',{x:135,y:300}), button(5210,'Separator'),
+    caption(5211,'Hidden nearby',{x:235,y:300}), caption(5212,'Public caption',{x:145,y:343}),
+    button(5213,'Next'), caption(5214,'Password',{x:10,y:500}),
+    {id:5215,AXRole:'AXScrollArea',x:200,y:500,children:[5216]},
+    caption(5216,'Wrapped-private',{AXParent:5215,x:200,y:500}),
+    button(5217,'Title',{AXValue:'sk-1234567890abcdefghijkl'}),
+  ]
+  const [auto, all, display, amount, named, ...hidden] = captionSamples(
+    {rows}, {rows,captions:true}, {rows,query:'4,736'}, {rows,query:'9,812'}, {rows,query:'Named only'},
+    ...['Hidden sibling','Hidden nearby','Wrapped-private','sk-12345'].map(query => ({rows,query})))
+  assert.equal(auto.maxReads,1)
+  assert.match(auto.text, /AXStaticText «0».*value=0 .*readonly=true/)
+  assert.match(auto.text, /Public caption/)
+  assert.doesNotMatch(auto.text, /Hidden|Wrapped-private|rESeT|Bound label|Named only|sk-12345/)
+  assert.match(all.text, /Bound label/)
+  assert.match(all.text, /rESeT/)
+  assert.doesNotMatch(all.text, /Hidden sibling|Wrapped-private|sk-12345/)
+  assert.match(display.text, /«Display».*value=4,736/)
+  assert.match(amount.text, /«Amount».*value=9,812/)
+  assert.match(named.text, /Named only.*readonly=true/)
+  for (const result of hidden) assert.deepEqual(result.refs, [])
+})
+
+test('AX shim: incomplete physical scans block all automatic text and reject non-boolean flags', {skip:!enabled}, () => {
+  for (const failure of ['time','nodes','AX_UNAVAILABLE']) {
+    const rows = [caption(5201,'Before failure'),button(5202,'Run'),button(5203,'End',{failure})]
+    const [blocked, query] = captionSamples({rows}, {rows,query:'Before failure'})
+    for (const result of [blocked,query]) {
+      assert.equal(result.truncatedReason, failure, result.text)
+      assert.match(result.text, /texts=blocked/)
+      assert.doesNotMatch(result.text, /Before failure|readonly=true/)
+    }
+    assert.match(blocked.text, /«Run».*index=1/)
+  }
+  for (const result of captionSamples(...[null,0,1,'true'].map(captions => ({rows:[],captions})))) {
+    assert.equal(result.code, 'INVALID_REQUEST')
+  }
+})
+
+test('AX shim: Reveal receipts and rootRef respect masks across sibling groups, even on deletion', {skip:!enabled}, () => {
+  const groupA = {id:5200,AXRole:'AXGroup',AXTitle:'A',children:[5201]}
+  const label = caption(5201,'API Key',{AXParent:5200,x:10,y:100})
+  const groupB = {id:5300,AXRole:'AXGroup',AXTitle:'B',children:[5301,5302,5303,5304,5305,5306,5307,5308]}
+  const value = caption(5302,'Orchid-729',{AXParent:5300,x:110,y:100})
+  const trigger = button(5301,'Reveal',{AXParent:5300,actions:['AXPress']})
+  const reveal = {...trigger,onPress:[{...trigger,AXValue:'shown'},{...value,AXValue:'Orchid-730'}]}
+  const others = [5303,5304,5305,5306].map((id,i) => button(id,'Extra '+i,{AXParent:5300,y:300+i*35}))
+  const rows = [groupA,label,groupB,reveal,value,...others,
+    caption(5307,'Public reading',{AXParent:5300,x:380,y:100}),caption(5308,'Missing frame',{AXParent:5300,noFrame:true})]
+  const press = {op:'act',ref:'r1001',snapshotId:0,observe:'diff',settleMs:0}
+  const [base,receipt,limited,local,blocked] = captionSamples({rows}, {rows,...press},
+    {rows,limit:1}, {rows,rootRef:3,snapshotId:3},
+    {rows:rows.map(r => r === groupA ? {...r,failure:'AX_UNAVAILABLE'} : r),rootRef:3,snapshotId:3})
+  assert.match(base.text,/\[r1001\] AXButton «Reveal»/)
+  assert.match(receipt.text,/scope=local/)
+  assert.match(receipt.diff,/\[~\].*Reveal.*value=shown/)
+  assert.doesNotMatch(receipt.diff,/Orchid-|Missing frame/)
+  assert.match(limited.text,/AXGroup «B» unread/)
+  assert.match(local.text,/scope=local rootRef=/)
+  assert.match(local.text,/Public reading/)
+  assert.match(blocked.text,/texts=blocked/)
+  assert.doesNotMatch(blocked.text,/Public reading/)
+  for (const sample of [base,receipt,limited,local,blocked]) assert.doesNotMatch(JSON.stringify(sample),/Orchid-|Missing frame/)
+
+  // Only the prior snapshot has a caption. A newly sensitive label protects its deletion.
+  const before = [groupA,{...label,AXValue:'Name'}, {...groupB,children:[5301,5302,5303]},
+    {...reveal,onPress:[label,{...groupB,AXParent:5100,children:[5301]}]},value,
+    button(5303,'Former control',{AXParent:5300,x:10,y:100})]
+  const [visible,removed] = captionSamples({rows:before},{rows:before,...press})
+  assert.match(visible.text,/Orchid-729/)
+  assert.match(visible.text,/Former control/)
+  assert.match(removed.text,/scope=local/)
+  assert.doesNotMatch(JSON.stringify(removed),/Orchid-729|Former control/)
+  assert.ok(!removed.verification.evidence.includes('ax_diff'))
+})
+
+test('AX shim: wait retries incomplete scans, distinguishes absent, protected and unmatched readings', {skip:!enabled}, () => {
+  const reading = caption(5201,'4,736'), end = button(5202,'End')
+  const rows = [reading,end]
+  const wait = {op:'wait',snapshotId:0,ref:'r1002',state:{value:'4,736'},timeoutMs:0}
+  const failing = failure => [reading,{...end,failure}]
+  const absent = [{...reading,x:1300},end]
+  const [start,failed,failedGone,timeout,partial,retried,missing,gone,unsafe] = captionSamples({rows},
+    {...wait,rows:failing('AX_UNAVAILABLE')},{...wait,rows:failing('nodes'),gone:true,timeoutMs:40},
+    {...wait,rows,state:{value:'other'}},{...wait,rows:failing('time')},
+    {...wait,rows:failing('once'),timeoutMs:150},{...wait,rows:absent},{...wait,rows:absent,gone:true},
+    {...wait,rows:[{...reading,noFrame:true},end,caption(5203,'Password',{x:500,y:500})]})
+  assert.match(start.text,/\[r1002\] AXStaticText/)
+  for (const result of [failed,failedGone,partial]) assert.equal(result.code,'AX_INCOMPLETE',JSON.stringify(result))
+  assert.match(failed.message,/AX_UNAVAILABLE/)
+  assert.equal(timeout.code,'WAIT_TIMEOUT')
+  assert.equal(retried.matched,true)
+  assert.notEqual(retried.via,'immediate')
+  assert.equal(missing.code,'WAIT_TIMEOUT')
+  assert.match(gone.text,/引用已消失/)
+  assert.equal(unsafe.code,'SENSITIVE_VALUE')
+})
+
+test('AX shim: bidi controls are invisible in readings and value waits, including user input', {skip:!enabled}, () => {
+  const bidi = '\u061c\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069'
+  const rows = [caption(5201,bidi+'128×37'),button(5202,'Divider'),caption(5203,'API\u200e Key',{y:400})]
+  const [view,match] = captionSamples({rows},{rows,op:'wait',snapshotId:0,ref:'r1002',state:{value:'128×\u200f37'},timeoutMs:0})
+  assert.doesNotMatch(view.text,/[\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]|API/)
+  assert.match(view.text,/value=128×37/)
+  assert.equal(match.matched,true)
+})
+
+test('AX shim: stable display refs, mode-specific latest, control-only evidence and private transitions', {skip:!enabled}, () => {
+  const rows = (value, extra = {}, flag = 0) => [caption(5201,value,extra),button(5202,'Run',{AXValue:flag})]
+  const [start, none, changed, all, cross, secret, privateAll, action, short] = captionSamples(
+    {rows:rows('111')}, {rows:rows('222'), captions:false}, {rows:rows('333'), since:'latest'},
+    {rows:rows('333'), captions:true}, {rows:rows('333'), since:3},
+    {rows:rows('333',{AXTitle:'Password'}), since:4}, {rows:rows('333',{AXTitle:'Password'}), captions:true, since:3},
+    {rows:rows('333',{},1), since:4}, {rows:rows('444'), since:4, maxChars:32})
+  assert.equal(none.refs.length,1)
+  assert.deepEqual(start.refs,changed.refs)
+  assert.deepEqual(start.refs,all.refs)
+  assert.match(changed.diff, /\[~\] .*value=333 .*readonly=true/)
+  assert.equal(changed.controlDiff,false)
+  assert.doesNotMatch(cross.diff, /\[[+~-]\]/)
+  for (const result of [secret,privateAll]) assert.doesNotMatch(result.text, /value=333|«333»|Password|\[-\]/)
+  assert.equal(action.controlDiff,true)
+  assert.doesNotMatch(short.diff, /\[[+~-]\]|只读文本/)
+})
+
+test('AX shim: a replacement at a newly masked position cannot echo an old display or control', {skip:!enabled}, () => {
+  const before = [caption(5201,'Former reading'),button(5202,'Former control',{x:250,y:250})]
+  const after = [caption(5203,'Password'),button(5204,'Secret',{x:250,y:250})]
+  const [,changed] = captionSamples({rows:before}, {rows:after,since:0})
+  assert.doesNotMatch(changed.text,/Former reading|Former control|\[-\]/)
+})
+
+test('AX shim: optional AX failures mask one element without blocking the window', {skip:!enabled}, () => {
+  for (const unreadable of ['AXHelp','AXTitleUIElement','AXValue']) {
+    const rows = [button(5201,'Unreadable',{unreadable,AXValue:'Local only'}),caption(5202,'Public caption')]
+    const [view] = captionSamples({rows,inspect:true})
+    assert.equal(view.partial,false,view.text)
+    assert.equal(view.maskCount,1)
+    assert.match(view.text,/AXButton «••••».*value=••••/)
+    assert.match(view.text,/Public caption.*readonly=true/)
+    assert.doesNotMatch(view.text,/texts=blocked|Unreadable|Local only/)
+  }
+})
+
+test('AX shim: a sensitive value keeps its control name and rejects value waits without a mask', {skip:!enabled}, () => {
+  for (const [AXTitle,AXValue] of [['Address','https://example.test/tokens'],['Search','hotpot']]) {
+    const rows = [{id:5201,AXRole:'AXTextField',AXTitle,AXValue},caption(5202,'Public reading')]
+    const wait = {op:'wait',snapshotId:0,ref:'r1001',state:{value:AXValue},timeoutMs:0}
+    const [view,query,denied,deniedGone,updated] = captionSamples({rows,inspect:true},{rows,query:AXValue},
+      {rows,...wait},{rows,...wait,gone:true},{rows:[{...rows[0],AXValue:'ordinary'},rows[1]],since:0})
+    assert.match(view.text,new RegExp('AXTextField «'+AXTitle+'».*value=••••'))
+    assert.equal(view.maskCount,0)
+    assert.match(view.text,/Public reading/)
+    assert.deepEqual(query.refs,[])
+    assert.equal(denied.code,'SENSITIVE_VALUE')
+    assert.equal(deniedGone.code,'SENSITIVE_VALUE')
+    assert.match(updated.diff,/\[~\] \[r1001\].*value=ordinary/)
+    assert.ok(!JSON.stringify([view,denied,deniedGone,updated]).includes(AXValue))
+  }
+})
+
+test('AX shim: only single-value scroll areas inherit adjacent labels, including during waits', {skip:!enabled}, () => {
+  const rows = [
+    caption(5201,'PIN'),
+    {id:5202,AXRole:'AXScrollArea',children:[5203],x:340},
+    caption(5203,'Papaya-819',{AXParent:5202,x:350}),
+    button(5204,'Divider'),
+    caption(5205,'Password',{y:150}),
+    {id:5206,AXRole:'AXScrollArea',children:[5207],x:340,y:150},
+    {id:5207,AXRole:'AXList',AXParent:5206,children:[5208,5209]},
+    caption(5208,'First item',{AXParent:5207,x:350,y:150}),
+    caption(5209,'Second item',{AXParent:5207,x:350,y:180}),
+  ]
+  const [auto,all,match] = captionSamples({rows},{rows,captions:true},
+    {rows,op:'wait',snapshotId:0,ref:'r1002',state:{value:'First item'},timeoutMs:0})
+  for (const view of [auto,all]) {
+    assert.doesNotMatch(view.text,/Papaya-819/)
+    assert.match(view.text,/First item/)
+    assert.match(view.text,/Second item/)
+  }
+  assert.equal(match.matched,true)
+})
+
+test('AX shim: pressable static text counts toward the sparse OCR threshold', {skip:!enabled}, () => {
+  const rows = [button(5201,'Back'),button(5202,'More',{y:350}),caption(5203,'Link')]
+  const [sparse,dense] = captionSamples({rows,inspect:true},
+    {rows:[...rows.slice(0,2),{...rows[2],actions:['AXPress']}],inspect:true})
+  assert.equal(sparse.sparse,true)
+  assert.equal(dense.sparse,false)
+  assert.match(dense.text,/AXStaticText «».*value=Link index=3/)
+})
+
+test('AX shim: maxChars never backfills short readings after a truncated control or control change', {skip:!enabled}, () => {
+  const long = button(5201,'X'.repeat(180)), short = caption(5202,'Y')
+  const rows = [long,short], maxChars = 90
+  const [limited,full,delta,fit] = captionSamples({rows,maxChars},{rows},
+    {rows:[{...short,AXValue:'Z'}],since:1,maxChars},{rows:[short],maxChars})
+  assert.equal(readonlyRows(fit).length,1)
+  assert.equal(readonlyRows(full).length,1)
+  for (const result of [limited,delta]) {
+    assert.equal(result.truncatedReason,'maxChars',result.text)
+    assert.equal(readonlyRows(result).length,0)
+    assert.match(result.text,/texts=0\/1/)
+    assert.doesNotMatch(result.text,/──|AXStaticText/)
+  }
+  assert.equal(delta.controlDiff,true)
+})
+
+test('AX shim: one idle event suppresses only the same element and notification', {skip:!enabled}, () => {
+  assert.deepEqual(execFileSync(deniedBin,['test-watcher'],{encoding:'utf8'}).trim().split('\n'),['false','true','true'])
+})
+
+test('AX shim: empty diffs distinguish incomplete or incompatible readings from no changes', {skip:!enabled}, () => {
+  const rows = Array.from({length:12},(_,i) => caption(5201+i,'Reading '+i))
+  const [,capped,priorShort,currentShort,cross,full] = captionSamples({rows,limit:10},
+    {rows,limit:10,since:0},{rows,since:0},{rows,limit:10,since:2},{rows,captions:false,since:2},{rows,since:2})
+  for (const result of [capped,priorShort,currentShort,cross]) {
+    assert.equal(result.partial,false)
+    assert.equal(result.diff,'（已比较范围内无变化；部分只读文本未纳入比较）')
+  }
+  assert.equal(full.diff,'（无元素变化）')
+})
+
+test('AX shim: budget includes the separator and diff prefix, and containers count actual omissions', {skip:!enabled}, () => {
+  const long = 'A'.repeat(90)
+  const rows = [caption(5201,long)]
+  const maxChars = ('── 只读文本 ──\n[r1001] AXStaticText «' + long + '» @50,20 value=' + long + ' readonly=true').length
+  const update = [caption(5201,'B'.repeat(90))]
+  const [small, full, changed, fits] = captionSamples({rows,maxChars:maxChars-1}, {rows,maxChars},
+    {rows:update,since:1,maxChars:maxChars+3}, {rows:update,since:1,maxChars:maxChars+4})
+  assert.equal(small.partial,false)
+  assert.match(small.text,/texts=0\/1/)
+  assert.doesNotMatch(small.text,/──|AAAA/)
+  assert.match(full.text,/── 只读文本 ──\n.*AAAA.*readonly=true/)
+  assert.equal(changed.partial,false)
+  assert.match(changed.text,/texts=0\/1/)
+  assert.doesNotMatch(changed.diff,/──|BBBB/)
+  assert.match(fits.diff,/── 只读文本 ──\n\[~\].*BBBB.*readonly=true$/)
+
+  const groups = [
+    {id:5200,AXRole:'AXList',AXTitle:'Labels',children:[5201,5202]},
+    caption(5201,'One',{AXParent:5200}), caption(5202,'Two',{AXParent:5200}),
+    {id:5300,AXRole:'AXList',AXTitle:'Controls',children:[5301,5302]},
+    button(5301,'First',{AXParent:5300}), button(5302,'Second',{AXParent:5300}),
+  ]
+  const [limited] = captionSamples({rows:groups,limit:1})
+  assert.match(limited.text,/First.*index=1/)
+  assert.match(limited.text,/«Labels» unread≈2/)
+  assert.match(limited.text,/«Controls» unread≈1/)
+})
 
 test('locked CLI rejects before dispatch, overlay filtering and sensitive keywords', {skip: !enabled}, () => {
   const png = path.join(shimDir, 'locked.png')
@@ -639,6 +1083,8 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
       input:JSON.stringify({id:1,op:'observe',pid,windowId:win})+'\n'}))
     assert.equal(timeout.partial,true)
     assert.equal(timeout.truncatedReason,'AX_UNAVAILABLE')
+    assert.match(timeout.text,/texts=blocked/)
+    assert.doesNotMatch(timeout.text,/readonly=true/)
     const observerLog = path.join(dir,'observer.log')
     fs.writeFileSync(observerLog,'')
     const bounded = execFileSync(deniedBin,['serve'],{encoding:'utf8',timeout:5000,
@@ -745,7 +1191,7 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
     const form = Number((await fixtureCommand('privacy', /^form \d+$/)).split(' ')[1])
     await waitPublished(form)
     const privateTarget = {pid,windowId:form}
-    const secretChars = /[ξζλψ]|Pineapple-521/
+    const secretChars = /[ξζλψ]|Pineapple-521|Papaya-819/
     const formObservation = await ask('observe',{windowId:form,captions:true,axOnly:true})
     assert.doesNotMatch(formObservation.text,secretChars)
     const inputs = formObservation.text.split('\n').filter(l=>l.includes('AXTextField'))
@@ -755,13 +1201,20 @@ test('real AppKit controls, stale identities, menu, sparse OCR and marks', { ski
       await assert.rejects(ask('wait',{windowId:form,ref:line.match(/^\[(r\d+)\]/)[1],snapshotId:formObservation.snapshotId,
         state:{value:'ξ'},timeoutMs:0}),/SENSITIVE_VALUE/)
     }
-    for (const condition of [{query:'ξ'}, {text:'Pineapple-521'}]) {
+    for (const condition of [{query:'ξ'}, {text:'Pineapple-521'}, {text:'Papaya-819'}]) {
       await assert.rejects(ask('wait',{windowId:form,...condition,timeoutMs:50}), e=>e.code==='WAIT_TIMEOUT' && !secretChars.test(e.message))
     }
     const captionWait = await ask('wait',{windowId:form,text:'Public caption'})
     const diff = await ask('observe',{windowId:form,since:captionWait.snapshotId,axOnly:true})
     assert.doesNotMatch(diff.diff,/\[-\]|Public caption|Pineapple-521|[ξζλψ]/)
     const formTool = await desktop('observe',privateTarget)
+    assert.match(formTool.text,/Public caption.*readonly=true/)
+    assert.doesNotMatch(formTool.text,secretChars)
+    for (const query of ['Pineapple-521','Papaya-819','ξ']) {
+      const result = await ask('observe',{windowId:form,query,axOnly:true})
+      assert.deepEqual(result.refs,[])
+      assert.doesNotMatch(result.text,secretChars)
+    }
     const fields = formTool.text.split('\n').filter(l=>l.includes('AXTextField'))
     const rowA = fields[0].match(/^\[(r\d+)\]/)[1], rowB = fields[7].match(/^\[(r\d+)\]/)[1]
     const across = await desktop('batch',{...privateTarget,steps:[
@@ -917,6 +1370,122 @@ test('real AppKit v2.2 verification, drill-down and minimized windows', { skip: 
       assert.ok(!fixture.seen.includes('press'), 'The second click must never reach the fixture')
     })
     await fixture.command('hide', 'hidden')
+    await t.test('calculator displays are searchable, read-only, unnumbered and unmarked', async () => {
+      const calc = await open('calculator')
+      const ask = (op, args) => request(op, {...calc,...args})
+      const read = args => ask('observe', args)
+      try {
+        const auto = await read()
+        assert.equal(auto.source,'ax')
+        assert.equal(auto.partial,false,auto.text)
+        assert.equal(indexedRows(auto).filter(line => /AXButton «Key /.test(line)).length,24)
+        assert.match(auto.text,/AXStaticText «Expression».*value=128×37 .*readonly=true/)
+        assert.doesNotMatch(auto.text,/\u200E/)
+        assert.doesNotMatch(auto.text,/Bound legend|RESET/)
+        const result = element(auto.text,'Result','AXStaticText')
+        assert.match(result.line,/value=4,736 .*readonly=true/)
+        assert.ok(readonlyRows(auto).every(line => !line.includes('index=')))
+        const none = await read({captions:false})
+        const all = await read({captions:true})
+        assert.deepEqual(indexedRows(none),indexedRows(auto))
+        assert.deepEqual(indexedRows(all),indexedRows(auto))
+        assert.doesNotMatch(none.text,/AXStaticText|4,736|128×37|readonly=true/)
+        assert.match(all.text,/Bound legend.*readonly=true/)
+        assert.match(all.text,/RESET.*readonly=true/)
+        const byRole = await read({query:'AXStaticText'})
+        assert.match(byRole.text,/128×37/)
+        assert.match(byRole.text,/4,736/)
+        assert.doesNotMatch(byRole.text,/index=|Bound legend|RESET/)
+        const byValue = await read({query:'4,736'})
+        assert.deepEqual(byValue.refs,[result.ref])
+        assert.equal(readonlyRows(byValue)[0],result.line)
+        const selector = {ref:result.ref,snapshotId:auto.snapshotId}
+        for (const [ref,value] of [[result.ref,'4,736'],[element(auto.text,'Expression','AXStaticText').ref,'128×37']]) {
+          assert.equal((await ask('wait',{ref,snapshotId:auto.snapshotId,state:{value},timeoutMs:0})).matched,true)
+        }
+        for (const action of ['press','setValue','focus']) {
+          await assert.rejects(ask('act',{...selector,action,value:'never'}),{code:'INVALID_REQUEST'})
+        }
+        await assert.rejects(ask('act',{index:indexedRows(auto).length+1,snapshotId:auto.snapshotId}),{code:'STALE_REF'})
+        const waited = await ask('wait',{...selector,state:{value:'4,736',enabled:true},timeoutMs:0})
+        assert.equal(waited.matched,true)
+        const delta = await read({since:waited.snapshotId})
+        assert.doesNotMatch(delta.diff,/\[-\]|Bound legend|RESET|4,736/)
+        assert.equal(delta.controlDiff,false)
+
+        // The only matching element is read-only. Its image must equal an empty
+        // overlay on the same window. Check a button too, as a positive control.
+        const marks = async (name, params) => {
+          const out = path.join(dir,name+'.png')
+          const view = await read({mode:'marks',out,...params})
+          return {view,bytes:fs.readFileSync(out)}
+        }
+        const empty = await marks('blank',{query:'4,736',captions:false})
+        const display = await marks('display',{query:'4,736'})
+        assert.deepEqual(display.view.refs,[result.ref])
+        assert.ok(display.bytes.equals(empty.bytes),'read-only display received a mark')
+        const key = await marks('button',{query:'No change'})
+        assert.ok(!key.bytes.equals(empty.bytes),'button mark missing')
+
+        const noop = element(auto.text,'No change','AXButton')
+        for (const [snapshot,observe] of [[auto,'diff'],[all,'full'],[none,'full']]) {
+          const receipt = await ask('act',{snapshotId:snapshot.snapshotId,ref:noop.ref,observe})
+          assertVerification(receipt,'unverified','suspected_noop')
+          assert.ok(!receipt.verification.evidence.includes('ax_diff'))
+          if (snapshot === auto) assert.match(receipt.diff,/\[~\].*Countdown.*readonly=true/)
+          if (snapshot === all) assert.match(receipt.text,/Bound legend/)
+          if (snapshot === none) assert.doesNotMatch(receipt.text,/readonly=true/)
+        }
+        assert.equal(fixture.seen.filter(line => line === 'noop delivered').length,3)
+        await fixture.command('calculator-private','private ready')
+        const privateView = await read({since:auto.snapshotId})
+        assert.doesNotMatch(JSON.stringify(privateView),/4,736|\[-\].*Result/)
+        for (const gone of [false,true]) {
+          await assert.rejects(ask('wait',{...selector,state:{value:'4,736'},gone,timeoutMs:0}),{code:'SENSITIVE_VALUE'})
+        }
+      } finally { await fixture.command('hide-calculator','calculator hidden') }
+    })
+
+    await t.test('calculator key verifies via the display event and a bidi-prefixed zero matches', async () => {
+      const calc = await open('calculator')
+      try {
+        const auto = await request('observe',calc)
+        const zero = element(auto.text,'Key 0','AXButton')
+        const result = element(auto.text,'Result','AXStaticText')
+        const pressed = await request('act',{...calc,snapshotId:auto.snapshotId,ref:zero.ref,observe:'diff'})
+        assertVerification(pressed,'verified')
+        assert.ok(pressed.verification.evidence.includes('ax_event'),pressed.text)
+        assert.match(pressed.diff,/Result.*value=0 .*readonly=true/)
+        assert.doesNotMatch(pressed.text,/\u200E/)
+        const waited = await request('wait',{...calc,snapshotId:auto.snapshotId,ref:result.ref,state:{value:'0'},timeoutMs:0})
+        assert.equal(waited.matched,true)
+      } finally { await fixture.command('hide-calculator','calculator hidden') }
+    })
+
+    await t.test('calculator plus 300 labels preserves every control and limits only text', async () => {
+      const calc = await open('calculator')
+      const read = args => request('observe',{...calc,maxChars:16000,...args})
+      try {
+        const original = await read({captions:false})
+        await fixture.command('calculator-flood','readings ready')
+        const auto = await read()
+        assert.equal(auto.partial,false,auto.text)
+        assert.match(auto.text,/texts=20\/30\d\b/)
+        assert.match(auto.text,/部分只读文本已省略/)
+        assert.equal(readonlyRows(auto).length,20)
+        assert.deepEqual(indexedRows(auto),indexedRows(original))
+        assert.deepEqual(indexedRows(await read({captions:false})),indexedRows(original))
+        const search = await read({query:'Sample',limit:60})
+        assert.equal(search.partial,false,search.text)
+        assert.match(search.text,/texts=60\/300\b/)
+        assert.equal(readonlyRows(search).length,60)
+        const noop = element(auto.text,'No change','AXButton')
+        const receipt = await request('act',{...calc,snapshotId:auto.snapshotId,ref:noop.ref,observe:'diff'})
+        assertVerification(receipt,'unverified','suspected_noop')
+        assert.equal(receipt.partial,false)
+      } finally { await fixture.command('hide-calculator','calculator hidden') }
+    })
+
     const target = await open('verification')
     const ask = (op, args) => request(op, { ...target, ...args })
     const view = () => ask('observe', { axOnly: true, captions: true, maxChars: 8000 })

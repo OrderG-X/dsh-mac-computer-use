@@ -8,6 +8,10 @@ Accessibility-first Mac desktop control for DeepSeek Harness. The 16 desktop too
 
 [使用说明与工具列表](https://github.com/OrderG-X/dsh-mac-computer-use)
 
+## 2.2.1
+
+修复 `desktop_observe` 默认丢掉非交互 `AXStaticText` 读数的问题（#3）：默认采用「控件优先 + 剩余预算附带独立只读文本」，可直接读到计算器显示屏和状态文字且不挤占按钮配额；新增可选 `captions` 三态参数（省略/true/false，`captions-v1`）；只读文本 ref 禁止点击/填写但支持 `desktop_wait` 监听值变化；自动清理 `U+200E` 等不可见双向控制符并强化局部跨容器敏感近邻保护。
+
 ## 2.2.0
 
 常驻输入与事件驱动动作验真（返回 `verification`、`delivery`、`activated` 与滚动位回执）；默认拦截 `⌘Q`、`⌥⌘⎋`、`⌘H`/`⌥⌘H`、Finder `⇧⌘⌫` 及 Apple 菜单等系统危险操作（`allowSystemShortcut: true` 覆盖）；`desktop_batch` 遇到点击疑似无效、填字回滚或滚动反向时立即停步；`desktop_observe` 截断时支持 `rootRef` 容器下钻，`desktop_windows` 支持 `includeHidden: true` 查看最小化/隐藏窗口。

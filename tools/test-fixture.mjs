@@ -27,7 +27,7 @@ const args = process.argv.slice(2)
 fs.appendFileSync(process.env.DSH_TEST_ARGS, JSON.stringify(args) + '\\n')
 // DSH_TEST_FEATURES 模拟缺某项特性的旧引擎：'a,b' 只给这些；'-input-v1,-verify-v1' 从全集里去掉这些
 function features() {
-  const all = ['window-shot','serve-v3','wait-v1','batch-v1','input-v1','verify-v1','drill-v1','winstate-v1']
+  const all = ['window-shot','serve-v3','wait-v1','batch-v1','input-v1','verify-v1','drill-v1','winstate-v1','captions-v1']
   if (process.env.DSH_TEST_OLD) return ['window-shot']
   const spec = (process.env.DSH_TEST_FEATURES ?? '').split(',').map(f => f.trim()).filter(Boolean)
   const minus = spec.filter(f => f.startsWith('-')).map(f => f.slice(1)), plus = spec.filter(f => !f.startsWith('-'))
@@ -56,7 +56,7 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
 } else switch (args[0]) {
   case 'version': console.log(process.env.DSH_TEST_PROTOCOL || '2'); break
   case 'features': console.log(features().join('\\n')); break
-  case 'status': console.log(JSON.stringify({engineProtocol:'2', accessibility:false, screenRecording:true, sessionState:'unlocked'})); break
+  case 'status': console.log(JSON.stringify({engineProtocol:'2', caps:features(), accessibility:false, screenRecording:true, sessionState:'unlocked'})); break
   case 'serve': {
     // 按启用的特性分别响应：缺 input-v1 不认 op:'input'；缺 verify-v1 不认 settleMs，回执里也没有 verification 等字段
     const has = new Set(features()), verify = has.has('verify-v1')
@@ -69,7 +69,7 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
       const ok = fields => console.log(JSON.stringify({ id:q.id, ok:true, ...fields }))
       const fail = code => console.log(JSON.stringify({ id:q.id, ok:false, code, error:code }))
       if (q.query === 'null-reply') return console.log('null')
-      if (q.op === 'status') return ok({ engineProtocol:'2', caps:['window-shot','serve-v3','wait-v1','batch-v1'], sessionState:'unlocked', accessibility:true, screenRecording:false })
+      if (q.op === 'status') return ok({ engineProtocol:'2', caps:[...has], sessionState:'unlocked', accessibility:true, screenRecording:false })
       if (q.op === 'input' && !has.has('input-v1')) return fail('UNKNOWN_OP')
       if (!verify && ['act','input','menu'].includes(q.op) && 'settleMs' in q) return fail('UNEXPECTED_SETTLE_MS')
       if (q.pid === 99) return fail('SESSION_LOCKED')
@@ -88,6 +88,7 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
         return ok({matched:true,via:'immediate',elapsedMs:0,windowId,snapshotId,refs:['r1','r2'],text:'matched snapshotId='+snapshotId})
       }
       if (q.op === 'observe') {
+        if ('captions' in q && (!has.has('captions-v1') || typeof q.captions !== 'boolean')) return fail('UNEXPECTED_CAPTIONS')
         if (q.rootRef) {
           const prev = snapshots.get(q.session)
           if (!prev || (q.snapshotId && q.snapshotId !== prev.snapshotId)) return fail('STALE_REF')
@@ -100,7 +101,7 @@ if (process.env.DSH_TEST_HOLD === args[0]) {
         if (q.mode === 'marks') { record('windowCapture'); fs.writeFileSync(q.out, 'mock image') }
         const sparse = q.pid === 55
         if (sparse) record('memoryOCR')
-        return ok({ snapshotId, windowId, refs:['r1','r2'], containerRefs:['r5'], text:'snapshotId=' + snapshotId + (sparse ? ' source=ocr\\n[o1] «Canvas» @14,21' : ' source=ax\\n[r1] AXButton «OK» @14,21\\n[r2] AXTextField value=••••') })
+        return ok({ snapshotId, windowId, controlDiff:true, refs:['r1','r2'], containerRefs:['r5'], text:'snapshotId=' + snapshotId + (sparse ? ' source=ocr\\n[o1] «Canvas» @14,21' : ' source=ax\\n[r1] AXButton «OK» @14,21\\n[r2] AXTextField value=••••') })
       }
       if (q.op === 'act') {
         if (q.ref === 'r88') return fail('DISABLED')
