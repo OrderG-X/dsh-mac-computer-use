@@ -1,4 +1,6 @@
-# dsh-mac-computer-use 2.2.1
+# dsh-mac-computer-use 2.2.1 (Archived)
+
+> Archived / Unmaintained: DeepSeek Harness 0.3.0+ ships with an official computer-use plugin (`@deepseek-ai/dsh-cua-bundle`). Prefer the official plugin on DSH 0.3+.
 
 Use DSH's desktop_* tools for native Mac apps and dialogs. Use dsh-chrome-bridge's browser_* tools for web page content. Text-only models including DeepSeek V4 can use the default observation.
 

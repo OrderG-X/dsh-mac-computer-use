@@ -1,5 +1,10 @@
 # Mac 桌面操作 · dsh-mac-computer-use
 
+> **已停止维护并归档 / Archived & Unmaintained**
+> DeepSeek Harness `0.3.0` 起已提供官方桌面操作插件（`@deepseek-ai/dsh-cua-bundle`），建议直接切换至官方插件。本仓库停留在 `v2.2.1` 设为只读归档，不再更新或受理新 Issue。
+>
+> DeepSeek Harness `0.3.0+` now ships with an official computer-use plugin (`@deepseek-ai/dsh-cua-bundle`). This repository is archived at `v2.2.1` and no longer maintained.
+
 让 DeepSeek Harness（DSH）用纯文字读取 Mac 应用里的控件、填写表单、点击按钮和执行菜单。DeepSeek V4 等纯文本模型可以直接使用 AX 观察结果。默认操作发给目标应用，真实鼠标可以继续使用。
 
 ## 开始使用
